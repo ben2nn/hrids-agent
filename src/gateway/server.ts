@@ -7,11 +7,11 @@ import { randomBytes, timingSafeEqual, scryptSync } from 'crypto'
 import jwt from 'jsonwebtoken'
 import { SessionManager } from './SessionManager.js'
 import { listSessions as listDiskSessions, loadSessionMessages, loadArchive, loadSessionMeta, listArchives as listSessionArchives, deleteSessionFromDisk } from '../core/SessionStore.js'
-import { migrateEventsToMessages } from '../core/ConversationStore.js'
+import { eventLogToMessages } from '../core/ConversationStore.js'
 import { logger } from '../core/logger.js'
 import { load as parseYaml } from 'js-yaml'
 import type { CreateSessionRequest } from './types.js'
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, renameSync } from 'fs'
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, renameSync, openSync, readSync, closeSync } from 'fs'
 import { resolve, join, basename, extname } from 'path'
 import { loadConfig, saveConfig, getConfigDir } from '../core/Config.js'
 import mammoth from 'mammoth'
@@ -356,7 +356,7 @@ export function createGateway(config: GatewayConfig = {}) {
     const busySessions = sessions.filter(s => s.status === 'busy').length
     const memUsage = process.memoryUsage()
     // 鉴权模式：none | token | login
-    const authMode = hasUsers ? (hasStaticToken ? 'token' : 'login') : 'none'
+    const authMode = hasUsers ? (hasStaticToken ? 'token' : 'login') : (hasStaticToken ? 'token' : 'none')
     res.json({
       status: 'ok',
       uptime: Math.floor((Date.now() - startTime) / 1000),
@@ -375,8 +375,12 @@ export function createGateway(config: GatewayConfig = {}) {
   })
 
   // ── 静态文件托管（鉴权之前，前端资源无需 token）────────────────
-  const webDistPath = join(resolve('.'), 'dist', 'web')
-  if (existsSync(webDistPath)) {
+  // 兼容两种构建布局：dist/web（测试/本地构建）与 web/dist（Docker 镜像）
+  const webDistPath = [
+    join(resolve('.'), 'dist', 'web'),
+    join(resolve('.'), 'web', 'dist'),
+  ].find(path => existsSync(path))
+  if (webDistPath) {
     log.info('托管前端静态文件', { path: webDistPath })
     app.use(express.static(webDistPath))
     // SPA fallback：非 API 的 GET 请求一律返回 index.html
@@ -636,7 +640,7 @@ export function createGateway(config: GatewayConfig = {}) {
       res.json([])
       return
     }
-    const messages = migrateEventsToMessages(archive as unknown as import('../core/ConversationStore.js').LegacyConversationEvent[])
+    const messages = eventLogToMessages(archive)
     res.json(convertToServerDisplayMessages(projectForDisplay(messages)))
   })
 
@@ -1695,7 +1699,6 @@ export function createGateway(config: GatewayConfig = {}) {
     }
 
     try {
-      const { statSync, openSync, readSync, closeSync } = require('fs') as typeof import('fs')
       const stat = statSync(logFile)
       // 最多读取文件尾部 5MB
       const MAX_READ = 5 * 1024 * 1024
@@ -1734,7 +1737,6 @@ export function createGateway(config: GatewayConfig = {}) {
     }
 
     try {
-      const { statSync, openSync, readSync, closeSync } = require('fs') as typeof import('fs')
       const stat = statSync(logFile)
       const MAX_READ = 5 * 1024 * 1024
       const readSize = Math.min(stat.size, MAX_READ)
@@ -1915,6 +1917,11 @@ export function createGateway(config: GatewayConfig = {}) {
           resolve()
         })
       })
+    },
+    /** 实际监听端口（port=0 时可获取系统分配端口，供测试使用） */
+    getPort(): number {
+      const address = server.address()
+      return address && typeof address === 'object' ? address.port : port
     },
     // 优雅关闭：等待进行中任务完成，再关闭 HTTP/WS 服务
     async stop(gracefulTimeoutMs = 10000): Promise<void> {

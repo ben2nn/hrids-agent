@@ -14,7 +14,7 @@ import { join } from 'path'
 import type { ToolDef } from '../core/Tool.js'
 import { QueryEngine } from '../core/QueryEngine.js'
 import { ToolRegistry } from '../core/ToolRegistry.js'
-import { PermissionManager } from '../core/PermissionManager.js'
+import { PermissionManager, type PermissionRequest } from '../core/PermissionManager.js'
 import { TeamManager } from '../core/coordinator/TeamManager.js'
 import { AgentPool } from '../core/coordinator/AgentPool.js'
 import { runWithCwd, getGlobalCwd } from '../core/cwd.js'
@@ -41,7 +41,29 @@ async function getMemoryContext(sessionId?: string): Promise<string> {
 const SUB_AGENT_SYSTEM_PROMPT = `你是一个专注的子智能体，负责完成分配给你的具体任务。
 - 专注于完成任务，不要偏离主题
 - 完成后输出清晰的结果摘要
-- 如果遇到无法解决的问题，说明原因并返回已完成的部分`
+- 如果遇到无法解决的问题，说明原因并返回已完成的部分
+
+探索/审查任务规范：
+- 先用 glob 了解文件结构，再用 grep 定位关键代码
+- file_read 不指定范围时大文件自动返回 head+tail+轮廓，用这个快速浏览
+- 只对关键文件用 startLine/endLine 精读，每次最多 200 行
+- 不要一次性读取所有文件，按需逐个读取
+- 最终输出结构化报告：发现、问题、建议
+
+工具路由：
+- 找文件 → glob | 搜内容 → grep | 看文件 → file_read | 改代码 → file_edit
+- 不确定位置时：glob → grep → file_read，逐层缩小范围
+- ⚠️ 禁止凭记忆断言"没有X"——必须先搜索验证
+- 探索阶段保持安静，直接调用工具，不要输出意图声明`
+
+// 子智能体禁止使用的工具：交互类、嵌套智能体类、团队管理类、调度类
+const SUB_AGENT_DENY_LIST = new Set([
+  'ask_user', 'decision',
+  'agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list',
+  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list',
+  'receive_message', 'send_message',
+  'schedule_cron',
+])
 
 // ── 共享辅助 ──────────────────────────────────────────────────────────────
 
@@ -81,7 +103,8 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
   return {
     name: 'agent',
     description: `派生一个子智能体来执行独立的子任务（阻塞等待完成）。
-适用场景：可独立执行的子任务（5+ 次工具调用）、需要并行处理多个独立工作
+适用场景：可独立执行的子任务（5+ 次工具调用）、需要并行处理多个独立工作、探索/审查/分析类任务（需要读取多个文件）
+探索任务：扫描项目、代码审查、架构分析等需要读取 5+ 个文件的任务，必须用子智能体隔离 context，避免撑爆主对话
 不适用场景：单次工具调用 → 直接调用 | 问候/闲聊 | 需要用户交互的任务`,
     inputSchema: agentSchema,
     readonly: false,
@@ -95,6 +118,18 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
       const sessionId = getCurrentSessionId()
       const mgr = getManager()
       if (!mgr) return { type: 'error', message: '子智能体无法启动：TeamManager 未初始化' }
+
+      // ask 模式下需要用户确认才能启动子智能体
+      const parentPermissions = mgr.getPermissions?.()
+      if (parentPermissions?.getMode() === 'ask') {
+        const req: PermissionRequest = {
+          toolName: 'agent',
+          description: `启动子智能体: ${input.description}`,
+          isReadonly: false,
+        }
+        const approved = await parentPermissions.check(req)
+        if (!approved) return { type: 'error', message: '用户拒绝启动子智能体' }
+      }
 
       let profile: AgentProfile | undefined
       let profilePrompt = ''
@@ -121,11 +156,13 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
 
       const allTools = mgr.getBaseTools()
       const config = loadConfig()
-      const deniedTools = new Set(config.toolPermissions?.defaultDenyList ?? ['todo_write', 'todo_update', 'todo_append', 'todo_reset'])
+      // 合并用户配置的 denyList 和子智能体专用黑名单
+      const userDenied = new Set(config.toolPermissions?.defaultDenyList ?? ['todo_write', 'todo_update', 'todo_append', 'todo_reset'])
+      const deniedTools = new Set([...userDenied, ...SUB_AGENT_DENY_LIST])
       const tools = input.allowed_tools
         ? allTools.filter(t => input.allowed_tools!.includes(t.name))
         : profile?.allowedTools
-          ? allTools.filter(t => profile.allowedTools!.includes(t.name))
+          ? allTools.filter(t => profile.allowedTools!.includes(t.name) && !SUB_AGENT_DENY_LIST.has(t.name))
           : allTools.filter(t => !deniedTools.has(t.name))
 
       const maxTurns = profile?.maxTurns ?? 30
@@ -137,6 +174,7 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
         registry: subRegistry,
         permissions,
         maxTurns,
+        subagent: true,
       })
 
       let result = ''
@@ -184,8 +222,9 @@ export function createAgentSpawnTool(): ToolDef<typeof spawnSchema> {
   return {
     name: 'agent_spawn',
     description: `启动一个后台子智能体执行独立任务，立即返回任务 ID（不等待完成）。
-适用场景：可独立执行的子任务、需要并行处理多个独立工作
+适用场景：可独立执行的子任务、需要并行处理多个独立工作、探索/审查类任务
 工作流：先用 agent_spawn 启动，再用 agent_wait 获取结果。可同时 spawn 多个。
+探索任务：扫描项目、代码审查等需要读取多个文件的任务，用子智能体隔离 context
 不适用场景：单次工具调用 → 直接调用 | 问候/闲聊 | 需要用户交互的任务`,
     inputSchema: spawnSchema,
     readonly: false,
@@ -199,6 +238,18 @@ export function createAgentSpawnTool(): ToolDef<typeof spawnSchema> {
       const sessionId = getCurrentSessionId()
       const mgr = getManager()
       if (!mgr) return { type: 'error', message: '子智能体无法启动：TeamManager 未初始化' }
+
+      // ask 模式下需要用户确认才能启动子智能体
+      const parentPermissions = mgr.getPermissions?.()
+      if (parentPermissions?.getMode() === 'ask') {
+        const req: PermissionRequest = {
+          toolName: 'agent_spawn',
+          description: `启动子智能体: ${input.description}`,
+          isReadonly: false,
+        }
+        const approved = await parentPermissions.check(req)
+        if (!approved) return { type: 'error', message: '用户拒绝启动子智能体' }
+      }
 
       let profile: AgentProfile | undefined
       if (input.profile) profile = resolveProfile(input.profile) ?? undefined

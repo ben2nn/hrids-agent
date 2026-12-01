@@ -136,6 +136,7 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
     setActivityNodes([])
     let assistantText = ''
     let thinkingText = ''
+    let pushed = false  // 防止 done handler 和兜底逻辑重复 push
     let eventCount = 0
     try {
       await runWithSession(sessionIdRef.current, async () => {
@@ -235,9 +236,9 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
               if (finalText) {
                 setActivityNodes([])
                 push({ role: 'assistant', text: finalText })
+                pushed = true
                 modelLog.write('[App] push assistant', { textLen: finalText.length, preview: finalText.slice(0, 50) })
                 assistantText = ''; thinkingText = ''
-              }
               }
               // 刷新 provider/model 显示（fallback 切换后同步更新）
               if (getProviderName) {
@@ -246,6 +247,7 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
                 modelRef.current = latest.model
               }
               break
+              }
           }
         }
       })
@@ -253,12 +255,14 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
       push({ role: 'error', text: String(err) })
     }
     modelLog.write('[App] for-await 结束', { eventCount, textLen: assistantText.length, thinkLen: thinkingText.length })
-    // 兜底：确保 assistant 消息一定被 push（sendStreaming 多轮时 done 事件可能不被消费）
-    const fallbackText = assistantText || thinkingText
-    if (fallbackText) {
-      push({ role: 'assistant', text: fallbackText })
-      assistantText = ''
-      thinkingText = ''
+    // 兜底：确保 assistant 消息一定被 push（generator 异常退出时 done 事件可能不被消费）
+    if (!pushed) {
+      const fallbackText = assistantText || thinkingText
+      if (fallbackText) {
+        push({ role: 'assistant', text: fallbackText })
+        assistantText = ''
+        thinkingText = ''
+      }
     }
     setActivityNodes([])
     setLoading(false)

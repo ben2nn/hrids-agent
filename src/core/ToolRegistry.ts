@@ -270,6 +270,18 @@ export class ToolRegistry {
       }
     }
 
+    // 工具级硬拦截（危险命令黑名单等）
+    if (tool.checkPermission) {
+      try {
+        const check = await tool.checkPermission(args as never)
+        if (!check.granted) {
+          return { type: 'error', message: `${name}: ${check.reason}` }
+        }
+      } catch (err) {
+        return { type: 'error', message: `${name}: permission check failed — ${(err as Error).message}` }
+      }
+    }
+
     // 审计日志
     for (const listener of this._auditListeners) {
       try {

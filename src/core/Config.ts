@@ -8,18 +8,39 @@ import type { CustomProviderConfig } from './providers/registry.js'
 import { normalizeProvider } from './providers/registry.js'
 import { loadYamlFile, saveYamlFile } from './YamlLoader.js'
 import { loadProviderProfiles } from './providers/ProviderProfileLoader.js'
+import { logger, type LogLevel } from './logger.js'
 
+const DEFAULT_CONFIG_DIR = join(homedir(), '.hrids')
 const OLD_CONFIG_DIR = join(homedir(), '.hrids-agent')
-const CONFIG_DIR = join(homedir(), '.hrids')
-const CONFIG_YAML_FILE = join(CONFIG_DIR, 'config.yaml')
-const MCP_FILE = join(CONFIG_DIR, 'mcp.json')
 
-// 启动时自动迁移旧目录
+/**
+ * 配置目录。
+ *
+ * 默认 `~/.hrids`；`HRIDS_CONFIG_DIR` 环境变量可覆盖，
+ * 用于测试沙箱、Docker 数据卷和便携式部署。
+ * 目录在调用时解析，避免模块加载顺序导致测试无法隔离。
+ */
+export function getConfigDir(): string {
+  const override = process.env.HRIDS_CONFIG_DIR?.trim()
+  return override || DEFAULT_CONFIG_DIR
+}
+
+function getConfigYamlFile(): string {
+  return join(getConfigDir(), 'config.yaml')
+}
+
+function getMcpFile(): string {
+  return join(getConfigDir(), 'mcp.json')
+}
+
+// 启动时自动迁移旧目录（显式覆盖配置目录时不迁移，避免污染测试/容器环境）
 function migrateOldConfigDir() {
-  if (existsSync(OLD_CONFIG_DIR) && !existsSync(CONFIG_DIR)) {
+  if (process.env.HRIDS_CONFIG_DIR?.trim()) return
+  const configDir = getConfigDir()
+  if (existsSync(OLD_CONFIG_DIR) && !existsSync(configDir)) {
     try {
-      renameSync(OLD_CONFIG_DIR, CONFIG_DIR)
-      process.stderr.write(`[config] 已迁移配置目录 ${OLD_CONFIG_DIR} → ${CONFIG_DIR}\n`)
+      renameSync(OLD_CONFIG_DIR, configDir)
+      process.stderr.write(`[config] 已迁移配置目录 ${OLD_CONFIG_DIR} → ${configDir}\n`)
     } catch (err) {
       process.stderr.write(`[config] 目录迁移失败（将继续使用旧目录）: ${String(err)}\n`)
     }
@@ -333,7 +354,7 @@ let _cachedConfig: ResolvedConfig | null = null
 let _cachedMtime = 0
 
 function ensureConfigDir() {
-  if (!existsSync(CONFIG_DIR)) mkdirSync(CONFIG_DIR, { recursive: true })
+  if (!existsSync(getConfigDir())) mkdirSync(getConfigDir(), { recursive: true })
 }
 
 /**
@@ -405,7 +426,7 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
     },
   }
 
-  return {
+  const resolved: ResolvedConfig = {
     // 基础字段
     model:    agent.model,
     provider: clean.provider,
@@ -446,11 +467,17 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
     logLevel:         logging.level,
     theme:            logging.theme,
   }
+
+  // 将配置中的日志级别应用到 logger（环境变量优先级更高）
+  const envLevel = process.env.LOG_LEVEL as LogLevel | undefined
+  logger.setLevel(envLevel ?? resolved.logLevel ?? 'info')
+
+  return resolved
 }
 
 export function loadConfig(): ResolvedConfig {
   // 检测活跃的配置文件
-  const activeFile = existsSync(CONFIG_YAML_FILE) ? CONFIG_YAML_FILE : null
+  const activeFile = existsSync(getConfigYamlFile()) ? getConfigYamlFile() : null
 
   // 检查文件是否被外部修改（mtime 变化则使缓存失效）
   if (_cachedConfig && activeFile) {
@@ -470,8 +497,8 @@ export function loadConfig(): ResolvedConfig {
   if (!activeFile) {
     const generated = normalize({})
     try {
-      saveYamlFile(CONFIG_YAML_FILE, generated)
-      process.stderr.write(`[config] 首次启动，已生成配置文件: ${CONFIG_YAML_FILE}\n`)
+      saveYamlFile(getConfigYamlFile(), generated)
+      process.stderr.write(`[config] 首次启动，已生成配置文件: ${getConfigYamlFile()}\n`)
     } catch (err) {
       process.stderr.write(`[config] 写入配置文件失败（将使用内存配置）: ${String(err)}\n`)
     }
@@ -486,13 +513,13 @@ export function loadConfig(): ResolvedConfig {
     }
 
     _cachedConfig = generated
-    _cachedMtime = existsSync(CONFIG_YAML_FILE) ? statSync(CONFIG_YAML_FILE).mtimeMs : 0
+    _cachedMtime = existsSync(getConfigYamlFile()) ? statSync(getConfigYamlFile()).mtimeMs : 0
     return generated
   }
 
   // 读取配置文件
   try {
-    const raw = loadYamlFile<Partial<AgentConfig>>(CONFIG_YAML_FILE)
+    const raw = loadYamlFile<Partial<AgentConfig>>(getConfigYamlFile())
     const config = normalize(raw)
 
     // 合并 mcp.json
@@ -532,9 +559,9 @@ export function loadConfig(): ResolvedConfig {
  *   2. McpServerConfig[]  （数组格式，与 config.yaml 的 mcpServers 一致）
  */
 function loadMcpFile(): McpServerConfig[] {
-  if (!existsSync(MCP_FILE)) return []
+  if (!existsSync(getMcpFile())) return []
   try {
-    const raw = JSON.parse(readFileSync(MCP_FILE, 'utf-8'))
+    const raw = JSON.parse(readFileSync(getMcpFile(), 'utf-8'))
     if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.mcpServers && !Array.isArray(raw.mcpServers)) {
       return Object.entries(raw.mcpServers as Record<string, Omit<McpServerConfig, 'name'>>).map(
         ([name, cfg]) => ({ name, ...cfg })
@@ -561,9 +588,9 @@ export function saveConfig(patch: Partial<AgentConfig>) {
   }
 
   const updated = normalize({ ...current, ...mergedPatch })
-  saveYamlFile(CONFIG_YAML_FILE, updated)
+  saveYamlFile(getConfigYamlFile(), updated)
   _cachedConfig = updated
-  _cachedMtime = existsSync(CONFIG_YAML_FILE) ? statSync(CONFIG_YAML_FILE).mtimeMs : 0
+  _cachedMtime = existsSync(getConfigYamlFile()) ? statSync(getConfigYamlFile()).mtimeMs : 0
 }
 
 /** 清除单例缓存（测试用） */
@@ -572,13 +599,9 @@ export function _resetConfigCache() {
   _cachedMtime = 0
 }
 
-export function getConfigDir(): string {
-  return CONFIG_DIR
-}
-
 /** 检查主智能体配置是否已初始化（agents/main/ 目录 + IDENTITY.md） */
 export function hasMainAgentConfig(): boolean {
-  const identityPath = join(CONFIG_DIR, 'agents', 'main', 'IDENTITY.md')
+  const identityPath = join(getConfigDir(), 'agents', 'main', 'IDENTITY.md')
   return existsSync(identityPath)
 }
 

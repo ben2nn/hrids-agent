@@ -162,6 +162,15 @@ export class FallbackProvider implements LLMProvider {
           if (attempt < MAX_RETRIES) {
             const delay = calcBackoff(attempt, llmErr.retryAfterMs)
             log.warn(`模型 ${provider.name}/${provider.model} 第 ${attempt} 次失败（${llmErr.code}: ${llmErr.message}），${Math.round(delay / 1000)}s 后重试`)
+            this.onStatus?.({
+              type: llmErr.code === 'rate_limited' ? 'rate_limited' : 'retrying',
+              provider: provider.name,
+              model: provider.model,
+              attempt,
+              maxAttempts: MAX_RETRIES,
+              delayMs: delay,
+              reason: llmErr.message,
+            })
             try { await sleep(delay, signal) } catch { return }
           }
         }

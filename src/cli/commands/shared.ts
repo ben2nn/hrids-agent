@@ -121,7 +121,7 @@ export async function initCli(opts: BaseCliOpts & {
   ]
 
   initProfileLoader(config.multiAgent?.profileDirs, process.cwd())
-  TeamManager.init(provider, tools)
+  TeamManager.init(provider, tools, permissions)
 
   const availableProfiles = listProfiles(config.multiAgent?.profiles)
   const initialPrompt = getCoordinatorSystemPrompt(undefined, tools, undefined, availableProfiles)

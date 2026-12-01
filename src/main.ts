@@ -56,7 +56,7 @@ async function main() {
   program
     .name('hrids-agent')
     .description('原创智能体 CLI，支持 Anthropic / OpenAI / DeepSeek / Groq / Ollama')
-    .version('0.1.0')
+    .version('1.0.0')
 
   // ── init 子命令 ──────────────────────────────────────────────
   program
@@ -272,7 +272,7 @@ async function main() {
       initProfileLoader(config.multiAgent?.profileDirs, process.cwd())
 
       // 初始化全局 TeamManager（多智能体协调）
-      TeamManager.init(provider, tools)
+      TeamManager.init(provider, tools, permissions)
 
       // 获取 profiles 用于 prompt
       const availableProfiles = listProfiles(config.multiAgent?.profiles)

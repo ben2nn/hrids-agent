@@ -89,7 +89,13 @@ export const GrepTool = buildTool({
   name: 'grep',
   description: `在文件中搜索文本模式，返回匹配行及行号。
 适用场景：在代码库中查找函数定义、配置项、错误信息等文本内容
-不适用场景：查找文件路径 → 用 glob | 读取整个文件 → 用 file_read`,
+不适用场景：查找文件路径 → 用 glob | 读取整个文件 → 用 file_read
+
+使用建议：
+- 用 include 参数限定文件类型（如 .ts）减少噪音
+- 搜索结果告诉你文件和行号，用 file_read(path, startLine, endLine) 精读上下文
+- 不确定搜索词时，先用宽泛关键词，再根据结果缩小范围
+- ⚠️ 禁止凭记忆声称"没有这个函数"——必须先 grep 验证`,
   inputSchema,
   readonly: true,
   stormExempt: true,  // 只读操作，豁免风暴检测

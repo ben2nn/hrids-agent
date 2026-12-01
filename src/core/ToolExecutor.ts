@@ -10,6 +10,7 @@ import type { PermissionManager, PermissionRequest } from './PermissionManager.j
 import type { EventBridge } from './EventBridge.js'
 import type { StormBreaker } from './StormBreaker.js'
 import type { Todo } from '../tools/TodoTool.js'
+import { loadTodos } from '../tools/TodoTool.js'
 import { logger } from './logger.js'
 import { auditLog } from './audit.js'
 import { truncateToolResult } from './projections.js'
@@ -47,6 +48,7 @@ export class ToolExecutor {
       getStormBreaker: () => StormBreaker
       getOnPermissionRequest?: () => ((req: PermissionRequest) => Promise<boolean>) | undefined
       onTodoSnapshotRefresh?: (snapshot: Todo[]) => void
+      defaultToolTimeoutMs?: number
     },
   ) {}
 
@@ -104,7 +106,10 @@ export class ToolExecutor {
     let allowed: boolean
     let sessionApproved = false
     const onPermissionRequest = this.deps.getOnPermissionRequest?.()
-    if (onPermissionRequest && !permReq.isReadonly && !permReq.planSafe) {
+    // plan 模式下跳过 onPermissionRequest 回调：写操作应由 PermissionManager 自动拒绝，
+    // 而非弹出权限对话框等待用户响应（该 Promise 永远不会被 resolve，导致引擎卡死）
+    const isPlanMode = this.permissions.getMode() === 'plan'
+    if (onPermissionRequest && !permReq.isReadonly && !permReq.planSafe && !isPlanMode) {
       this.events.permissionRequest(tc.name, description, permReq.isReadonly, tc.id, permReq.isDestructive, permReq.ruleContent)
       allowed = await onPermissionRequest(permReq)
       if (allowed) {
@@ -212,7 +217,7 @@ export class ToolExecutor {
     const inputTimeout = (effectiveInput as Record<string, unknown>)?.timeout
     const toolTimeoutMs = (typeof inputTimeout === 'number' && inputTimeout > 0)
       ? inputTimeout + TOOL_TIMEOUT_MARGIN_MS
-      : DEFAULT_TOOL_TIMEOUT_MS
+      : (this.deps.defaultToolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS)
 
     // 执行工具（超时 + abort 竞争）
     const toolPromise: Promise<ToolResult> = tool!.execute(effectiveInput as never, { onLog })
@@ -227,6 +232,11 @@ export class ToolExecutor {
 
     let abortListener: (() => void) | undefined
     const abortPromise: Promise<ToolResult> = new Promise(resolve => {
+      // 信号可能在本工具开始前就已中止，此时不会再触发 abort 事件
+      if (abortSignal.aborted) {
+        resolve({ type: 'error', message: '任务已被中止' })
+        return
+      }
       abortListener = () => resolve({ type: 'error', message: '任务已被中止' })
       abortSignal.addEventListener('abort', abortListener, { once: true })
     })
@@ -286,7 +296,6 @@ export class ToolExecutor {
       // todo 工具后刷新快照
       if (TODO_TOOLS.has(tc.name) && this.deps.onTodoSnapshotRefresh) {
         try {
-          const { loadTodos } = require('../tools/TodoTool.js')
           this.deps.onTodoSnapshotRefresh(loadTodos())
         } catch {
           // 读取失败不影响主流程
@@ -295,7 +304,7 @@ export class ToolExecutor {
     }
 
     const outputText = finalResult.type === 'success' ? finalResult.output : finalResult.message
-    const truncatedText = truncateToolResult(outputText, 10000)
+    const truncatedText = truncateToolResult(outputText, 4000)
     const outputPreview = truncatedText.slice(0, 200)
 
     const block: ContentBlock = {

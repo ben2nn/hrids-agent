@@ -1028,6 +1028,98 @@ export type LegacyConversationEvent =
   | LegacyToolExecutionEvent
 
 /**
+ * 归档事件日志（可能是旧格式或 KernelEvent 格式）
+ */
+export type ArchivedEvent = KernelEvent | LegacyConversationEvent
+
+/**
+ * 将事件日志（旧格式或 KernelEvent）转换为 ChatMessage[]。
+ *
+ * 说明：KernelEvent 的 tool_result 只保留 outputPreview/errorSummary，
+ * 无法还原完整工具输出；该转换仅用于历史归档展示，不用于重建 LLM 上下文。
+ */
+export function eventLogToMessages(events: ArchivedEvent[]): ChatMessage[] {
+  const messages: ChatMessage[] = []
+  const tsOf = (ev: ArchivedEvent): number => ('ts' in ev ? ev.ts : ev.timestamp)
+
+  for (const ev of events) {
+    switch (ev.type) {
+      case 'user_message':
+        messages.push({
+          role: 'user',
+          content: ev.content,
+          timestamp: tsOf(ev),
+          requestId: ev.requestId,
+          ...(ev.trigger ? { trigger: ev.trigger } : {}),
+          ...(ev.cronDescription ? { cronDescription: ev.cronDescription } : {}),
+          ...('images' in ev && ev.images ? { images: ev.images } : {}),
+        })
+        break
+
+      case 'assistant_message':
+        messages.push({
+          role: 'assistant',
+          content: ev.text || null,
+          timestamp: tsOf(ev),
+          requestId: ev.requestId,
+          ...(ev.thinking ? { thinking: ev.thinking } : {}),
+          ...('toolCalls' in ev && ev.toolCalls && ev.toolCalls.length > 0
+            ? { tool_calls: ev.toolCalls }
+            : {}),
+        })
+        break
+
+      case 'tool_result': {
+        const content = 'content' in ev
+          ? ev.content
+          : (ev.errorSummary ?? ev.outputPreview ?? '')
+        messages.push({
+          role: 'tool',
+          content,
+          tool_call_id: ev.toolCallId,
+          name: ev.toolName,
+          is_error: 'isError' in ev ? ev.isError : ev.status !== 'ok',
+          timestamp: tsOf(ev),
+          requestId: ev.requestId,
+        })
+        break
+      }
+
+      case 'compact':
+      case 'session_compacted':
+        messages.push({
+          role: 'user',
+          content: `[上下文压缩] ${ev.summary}`,
+          timestamp: tsOf(ev),
+          requestId: ev.requestId,
+        })
+        messages.push({
+          role: 'assistant',
+          content: '已了解之前的对话内容，将基于摘要继续工作。',
+          timestamp: tsOf(ev) + 1,
+          requestId: ev.requestId,
+        })
+        break
+
+      case 'system_event':
+        messages.push({
+          role: 'user',
+          content: ev.content,
+          timestamp: tsOf(ev),
+          requestId: ev.requestId,
+        })
+        break
+
+      // request_complete, tool_execution 等不转换为消息
+      default:
+        break
+    }
+  }
+
+  return messages
+}
+
+/**
  * 将旧格式事件日志转换为 ChatMessage[]（主存储格式）。
  * 用于迁移旧会话数据。
  */

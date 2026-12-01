@@ -22,7 +22,8 @@ const INJECTION_PATTERNS = [
 ]
 
 /** 零宽字符（用于隐藏边界标记） */
-const ZERO_WIDTH_CHARS = /[​‌‍⁠﻿­]/g
+// eslint-disable-next-line no-misleading-character-class -- match individual zero-width chars
+const ZERO_WIDTH_CHARS = /[\u200B\u200C\u200D\u2060\uFEFF\u00AD]/g
 
 /** LLM 特殊 Token */
 const LLM_TOKENS = /<\|im_start\|>|<\|im_end\|>|<\/?s>|\[INST\]|\[\/INST\]|<<SYS>>|<\/SYS>>/g

@@ -39,6 +39,8 @@ export default tseslint.config(
       "@typescript-eslint/no-unused-vars": "off",
       "@typescript-eslint/no-explicit-any": "off",
       "prefer-const": "off",
+      // 测试中常用只抛错的 async generator 模拟 Provider，无需 yield
+      "require-yield": "off",
     },
   },
 

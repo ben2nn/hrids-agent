@@ -5,8 +5,10 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     pool: 'forks',
-    include: ['src/**/*.test.ts', 'tests/**/*.test.ts'],
+    // 默认套件 = 单元 + 集成（E2E/Soak 由独立脚本按需运行）
+    include: ['tests/unit/**/*.test.ts', 'tests/integration/**/*.test.ts', 'src/**/*.test.ts'],
     exclude: ['node_modules', 'dist', '**/node_modules/**'],
+    setupFiles: ['tests/setup.ts'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html', 'lcov'],
@@ -14,15 +16,14 @@ export default defineConfig({
       exclude: ['src/**/*.test.ts', 'src/**/*.d.ts'],
       reportsDirectory: './coverage',
       thresholds: {
-        statements: 15,
-        branches: 15,
-        functions: 40,
-        lines: 15,
+        statements: 38,
+        branches: 65,
+        functions: 45,
+        lines: 38,
       },
     },
     testTimeout: 10000,
     hookTimeout: 10000,
-    retry: 1,
     passWithNoTests: false,
   },
 })

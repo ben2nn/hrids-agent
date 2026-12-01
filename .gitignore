@@ -7,4 +7,5 @@ bin
 .hrids
 .claude
 coverage
+test-results.xml
 .idea

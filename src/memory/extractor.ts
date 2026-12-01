@@ -5,11 +5,12 @@ import type { MemoryType } from './types.js'
 // ── 各类型的关键词模式 ────────────────────────────────────────
 
 const DECISION_PATTERNS = [
-  /\b(让我们|我们|我)(使用|选择|采用|切换到|决定用)\b/,
-  /\b(应该|决定|选择了|采用了|用了)\b/,
-  /\b(而不是|替代|代替)\b/,
-  /\b(因为|原因是|所以选)\b/,
-  /\b(架构|方案|策略|框架|技术栈)\b/,
+  // 中文没有 ASCII 词边界，不能使用 \b
+  /(让我们|我们|我)(使用|选择|采用|切换到|决定用)/,
+  /(应该|决定|选择了|采用了|用了)/,
+  /(而不是|替代|代替)/,
+  /(因为|原因是|所以选)/,
+  /(架构|方案|策略|框架|技术栈)/,
   /\blet'?s (use|go with|try|pick|choose|switch to)\b/i,
   /\bwe (decided|chose|went with|picked|settled on)\b/i,
   /\binstead of\b/i,
@@ -18,10 +19,10 @@ const DECISION_PATTERNS = [
 ]
 
 const PREFERENCE_PATTERNS = [
-  /\b(我喜欢|我偏好|我倾向于)\b/,
-  /\b(总是|永远|从不|绝不)(使用|用|做)\b/,
-  /\b(不要|不能|禁止)(使用|用)\b/,
-  /\b(规范|约定|风格|习惯)是\b/,
+  /(我喜欢|我偏好|我倾向于)/,
+  /(总是|永远|从不|绝不)(使用|用|做)/,
+  /(不要|不能|禁止)(使用|用)/,
+  /(规范|约定|风格|习惯)是/,
   /\bi prefer\b/i,
   /\balways use\b/i,
   /\bnever use\b/i,
@@ -30,10 +31,10 @@ const PREFERENCE_PATTERNS = [
 ]
 
 const MILESTONE_PATTERNS = [
-  /\b(终于|成功|完成了|实现了|搞定了)\b/,
-  /\b(第一次|首次|突破)\b/,
-  /\b(发现了|找到了|明白了|理解了)\b/,
-  /\b(上线了|发布了|部署了)\b/,
+  /(终于|成功|完成了|实现了|搞定了)/,
+  /(第一次|首次|突破)/,
+  /(发现了|找到了|明白了|理解了)/,
+  /(上线了|发布了|部署了)/,
   /\bit works?\b/i,
   /\bgot it working\b/i,
   /\bfixed\b/i,
@@ -44,11 +45,11 @@ const MILESTONE_PATTERNS = [
 ]
 
 const PROBLEM_PATTERNS = [
-  /\b(bug|错误|崩溃|失败|问题|故障)\b/,
-  /\b(不工作|不起作用|出错了)\b/,
-  /\b(根本原因|根因|原因是)\b/,
-  /\b(解决方案|修复方法|解决了)\b/,
-  /\b(bug|error|crash|fail|broke|broken|issue|problem)\b/i,
+  /\b(bug|error|crash|fail|issue|problem)\b/i,
+  /(错误|崩溃|失败|问题|故障)/,
+  /(不工作|不起作用|出错了)/,
+  /(根本原因|根因|原因是)/,
+  /(解决方案|修复方法|解决了)/,
   /\bdoesn'?t work\b/i,
   /\broot cause\b/i,
   /\bworkaround\b/i,

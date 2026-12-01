@@ -1,6 +1,6 @@
 // 会话管理器 —— 管理 agent 进程的生命周期
-import { existsSync, readFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, readFileSync, statSync } from 'fs'
+import { join, resolve } from 'path'
 import { createProvider, createProviderFromConfig, createVisionProviderFromConfig } from '../core/providers/index.js'
 import { QueryEngine } from '../core/QueryEngine.js'
 import type { Message } from '../core/QueryEngine.js'
@@ -30,7 +30,6 @@ import { destroyMemoryStackForSession, destroyMemoryStoreForSession } from '../m
 import type { LLMProvider } from '../core/providers/types.js'
 import type { CreateSessionRequest, SessionInfo } from './types.js'
 import type WebSocket from 'ws'
-import { resolve } from 'path'
 import { loadMediaFromFile, extractMediaFromText } from '../core/MediaProcessor.js'
 const log = logger.child({ component: 'gateway' })
 
@@ -198,7 +197,7 @@ export class SessionManager {
       ...mcpTools,
     ]
 
-    TeamManager.initForSession(sessionId, provider, tools)
+    TeamManager.initForSession(sessionId, provider, tools, permissions)
 
     // 恢复已有会话或新建：加载双存储（messages.jsonl + events.jsonl）
     let store: ConversationStore | undefined
@@ -933,13 +932,11 @@ ${writeTools.join('、')}
         const cwd = String(msg.cwd ?? '')
         if (cwd) {
           // 路径安全校验：规范化、禁止空字节
-          const { resolve } = require('path') as typeof import('path')
           if (cwd.includes('\0')) {
             this.broadcast(session, { type: 'error', message: `路径包含非法字符: ${cwd}` })
             break
           }
           const resolved = resolve(cwd)
-          const { existsSync, statSync } = require('fs') as typeof import('fs')
           if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
             this.broadcast(session, { type: 'error', message: `路径不存在或不是目录: ${cwd}` })
             break

@@ -25,9 +25,14 @@
     "start": "node dist/cli/index.js",
     "prepublishOnly": "npm run build",
     "test": "vitest --run",
-    "test:watch": "vitest",
-    "test:coverage": "vitest --run --coverage",
-    "test:ci": "vitest --run --coverage --reporter=default --reporter=junit --outputFile=test-results.xml",
+    "test:unit": "vitest --run --config vitest.unit.config.ts",
+    "test:integration": "vitest --run --config vitest.integration.config.ts",
+    "test:e2e": "vitest --run --config vitest.e2e.config.ts",
+    "test:soak": "vitest --run --config vitest.soak.config.ts",
+    "test:watch": "vitest --config vitest.unit.config.ts",
+    "test:coverage": "vitest --run --coverage && node scripts/check-coverage.mjs",
+    "test:ci": "vitest --run --coverage --reporter=default --reporter=junit --outputFile=test-results.xml && node scripts/check-coverage.mjs",
+    "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {

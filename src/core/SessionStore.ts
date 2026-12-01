@@ -2,7 +2,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, renameSync } from 'fs'
 import { randomBytes } from 'crypto'
 import { join } from 'path'
-import type { ConversationEvent, ChatMessage } from './ConversationStore.js'
+import type { ChatMessage } from './ConversationStore.js'
+import type { KernelEvent } from './KernelEvent.js'
 import { getConfigDir } from './Config.js'
 
 /** 压缩归档段元数据 */
@@ -52,10 +53,31 @@ export function extractSessionTitle(messages: readonly ChatMessage[]): { title?:
 }
 
 /**
+ * 健壮的 JSONL 解析：
+ * - 跳过空行、注释行和 schema marker
+ * - 单行损坏只跳过该行，不影响其余数据
+ */
+function parseJsonl<T>(content: string): T[] {
+  const out: T[] = []
+  for (const raw of content.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('//')) continue
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && '$schema' in parsed) continue
+      out.push(parsed as T)
+    } catch {
+      // 损坏行跳过，保留其余可恢复数据
+    }
+  }
+  return out
+}
+
+/**
  * 加载会话的事件日志。
  * 从 events.jsonl 加载，返回 null 表示文件不存在。
  */
-export function loadSessionEvents(sessionId: string): ConversationEvent[] | null {
+export function loadSessionEvents(sessionId: string): KernelEvent[] | null {
   const sessionDir = join(SESSIONS_DIR, sessionId)
   const eventsPath = join(sessionDir, 'events.jsonl')
 
@@ -63,12 +85,9 @@ export function loadSessionEvents(sessionId: string): ConversationEvent[] | null
     try {
       const content = readFileSync(eventsPath, 'utf-8')
       if (!content.trim()) return []
-      return content
-        .split('\n')
-        .filter(line => line.trim() && !line.startsWith('//'))  // 跳过 schema marker 行
-        .map(line => JSON.parse(line) as ConversationEvent)
+      return parseJsonl<KernelEvent>(content)
     } catch {
-      // 事件文件损坏时返回空数组，避免阻塞会话创建
+      // 事件文件不可读时返回空数组，避免阻塞会话创建
       return []
     }
   }
@@ -89,10 +108,7 @@ export function loadSessionMessages(sessionId: string): ChatMessage[] | null {
     try {
       const content = readFileSync(messagesPath, 'utf-8')
       if (!content.trim()) return []
-      return content
-        .split('\n')
-        .filter(line => line.trim() && !line.startsWith('//'))
-        .map(line => JSON.parse(line) as ChatMessage)
+      return parseJsonl<ChatMessage>(content)
     } catch {
       return []
     }
@@ -196,10 +212,12 @@ export function archiveSession(sessionId: string, summary: string): string {
   const archiveFilename = `events.${timestamp}.archive.jsonl`
   const archivePath = join(sessionDir, archiveFilename)
 
-  // 复制 events.jsonl 到归档文件
-  writeFileSync(archivePath, content, 'utf-8')
+  // 复制 events.jsonl 到归档文件（原子写入，避免崩溃留下半个文件）
+  const archiveTmp = archivePath + '.tmp'
+  writeFileSync(archiveTmp, content, 'utf-8')
+  renameSync(archiveTmp, archivePath)
 
-  // 更新归档元数据列表
+  // 更新归档元数据列表（原子写入）
   const archivesPath = join(sessionDir, 'archives.json')
   let archives: CompactArchive[] = []
   if (existsSync(archivesPath)) {
@@ -215,7 +233,9 @@ export function archiveSession(sessionId: string, summary: string): string {
     summary,
   })
 
-  writeFileSync(archivesPath, JSON.stringify(archives, null, 2), 'utf-8')
+  const archivesTmp = archivesPath + '.tmp'
+  writeFileSync(archivesTmp, JSON.stringify(archives, null, 2), 'utf-8')
+  renameSync(archivesTmp, archivesPath)
 
   return archiveFilename
 }
@@ -238,7 +258,7 @@ export function listArchives(sessionId: string): CompactArchive[] {
 /**
  * 读取指定归档段的事件日志
  */
-export function loadArchive(sessionId: string, filename: string): ConversationEvent[] | null {
+export function loadArchive(sessionId: string, filename: string): KernelEvent[] | null {
   if (filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
     return null
   }
@@ -248,11 +268,7 @@ export function loadArchive(sessionId: string, filename: string): ConversationEv
   try {
     const content = readFileSync(archivePath, 'utf-8')
     if (!content.trim()) return []
-    return content
-      .split('\n')
-      .filter(line => line.trim())
-      .map(line => JSON.parse(line))
-      .filter(obj => !obj.$schema) as ConversationEvent[]
+    return parseJsonl<KernelEvent>(content)
   } catch {
     return null
   }

@@ -36,6 +36,9 @@ jobs:
       - name: Run linter (root)
         run: npm run lint
 
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Install dependencies (web)
         run: cd web && npm ci
 
@@ -45,12 +48,27 @@ jobs:
       - name: Build project
         run: npm run build
 
-      - name: Run tests with coverage
-        run: npm run test:coverage
+      - name: Run unit tests
+        run: npm run test:unit
 
-      - name: Upload coverage report (可选)
+      - name: Run tests with coverage and gate
+        run: npm run test:ci
+
+      - name: Run E2E smoke tests
+        run: npm run test:e2e
+
+      - name: Upload coverage report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
           path: coverage/
+          retention-days: 7
+
+      - name: Upload JUnit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results.xml
           retention-days: 7

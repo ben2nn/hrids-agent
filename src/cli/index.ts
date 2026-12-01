@@ -26,7 +26,7 @@ async function main() {
   program
     .name('hrids-agent')
     .description('原创智能体 CLI，支持 Anthropic / OpenAI / DeepSeek / Groq / Ollama')
-    .version('0.2.0')
+    .version('1.0.0')
 
   // ── init 子命令 ──────────────────────────────────────────────
   program

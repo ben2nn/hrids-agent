@@ -276,11 +276,9 @@ export class SeekDbStore implements VectorStore {
 
 // ── 工厂函数：根据 config.yaml 创建对应后端 ──────────────────────────
 
-import { createRequire } from 'module'
-const _require = createRequire(import.meta.url)
+import { loadConfig } from '../core/Config.js'
 
 export function createVectorStore(db: Database.Database): VectorStore {
-  const { loadConfig } = _require('../core/Config.js') as { loadConfig: () => import('../core/Config.js').AgentConfig }
   const cfg = loadConfig().vectorStore ?? {}
   const backend = (cfg.backend ?? 'sqlite').toLowerCase()
   const url = cfg.url ?? ''

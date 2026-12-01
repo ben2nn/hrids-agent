@@ -3,9 +3,14 @@ import { existsSync, mkdirSync, appendFileSync, statSync, renameSync } from 'fs'
 import { join } from 'path'
 import { getConfigDir } from './Config.js'
 
-const AUDIT_DIR = join(getConfigDir(), 'logs')
-const AUDIT_FILE = join(AUDIT_DIR, 'audit.log')
 const MAX_AUDIT_SIZE = 50 * 1024 * 1024 // 50MB
+
+function getAuditDir(): string {
+  return join(getConfigDir(), 'logs')
+}
+function getAuditFile(): string {
+  return join(getAuditDir(), 'audit.log')
+}
 
 // 开放字符串类型，新增工具无需修改此文件
 // 建议格式：<模块>_<动作>，如 file_write、bash_execute、skillhub_install
@@ -22,17 +27,19 @@ export interface AuditEntry {
 }
 
 function ensureDir() {
-  if (!existsSync(AUDIT_DIR)) mkdirSync(AUDIT_DIR, { recursive: true })
+  const dir = getAuditDir()
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 }
 
 /** 日志轮转：超过大小限制时重命名为 .old（保留最近一份） */
 function rotateIfNeeded() {
   try {
-    if (!existsSync(AUDIT_FILE)) return
-    const stat = statSync(AUDIT_FILE)
+    const auditFile = getAuditFile()
+    if (!existsSync(auditFile)) return
+    const stat = statSync(auditFile)
     if (stat.size > MAX_AUDIT_SIZE) {
-      const rotated = AUDIT_FILE + '.old'
-      renameSync(AUDIT_FILE, rotated)
+      const rotated = auditFile + '.old'
+      renameSync(auditFile, rotated)
     }
   } catch { /* 轮转失败不阻塞写入 */ }
 }
@@ -42,7 +49,7 @@ export function auditLog(entry: Omit<AuditEntry, 'ts'>) {
   try {
     ensureDir()
     rotateIfNeeded()
-    appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', 'utf-8')
+    appendFileSync(getAuditFile(), JSON.stringify(full) + '\n', 'utf-8')
   } catch (err) {
     // 审计写入失败不影响主流程，但记录到 stderr 便于排查
     process.stderr.write(`[audit] 写入失败: ${err instanceof Error ? err.message : String(err)}\n`)

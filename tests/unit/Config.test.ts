@@ -39,11 +39,26 @@ beforeEach(() => {
   mockMtimes.clear()
 })
 
-import { loadConfig, saveConfig, _resetConfigCache } from '../../src/core/Config.js'
+import { loadConfig, saveConfig, _resetConfigCache, getConfigDir } from '../../src/core/Config.js'
 
 describe('Config', () => {
   beforeEach(() => {
     _resetConfigCache()
+  })
+  it('HRIDS_CONFIG_DIR 覆盖默认配置目录', () => {
+    expect(getConfigDir()).toBe(process.env.HRIDS_CONFIG_DIR)
+  })
+
+  it('不设置环境变量时回退到 ~/.hrids', () => {
+    const saved = process.env.HRIDS_CONFIG_DIR
+    delete process.env.HRIDS_CONFIG_DIR
+    try {
+      const { homedir } = require('os')
+      const { join } = require('path')
+      expect(getConfigDir()).toBe(join(homedir(), '.hrids'))
+    } finally {
+      process.env.HRIDS_CONFIG_DIR = saved
+    }
   })
   it('配置文件不存在时返回默认值', () => {
     const config = loadConfig()
@@ -73,8 +88,7 @@ describe('Config', () => {
   it('配置文件损坏时返回默认值', () => {
     // 写入无效 YAML
     const { join } = require('path')
-    const { homedir } = require('os')
-    const configFile = join(homedir(), '.hrids', 'config.yaml')
+    const configFile = join(getConfigDir(), 'config.yaml')
     mockStore.set(configFile, 'invalid: yaml: {{{')
 
     const config = loadConfig()

@@ -11,6 +11,7 @@ function makeMockContext(overrides: Partial<CommandContext> = {}): CommandContex
     getEstimatedTokens: vi.fn(() => 1000),
     getCostSummary: vi.fn(() => '费用摘要'),
     getBudgetInfo: vi.fn(() => ({ spent: 0.5, limit: 10 })),
+    getAvailableModels: vi.fn(() => [{ provider: 'test', model: 'test-model', isDefault: true }]),
     setModel: vi.fn(),
     getModel: vi.fn(() => 'test-model'),
     setMode: vi.fn(),

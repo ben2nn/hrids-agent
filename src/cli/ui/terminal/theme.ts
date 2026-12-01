@@ -56,30 +56,30 @@ export const STRIPE_BORDER = {
 /** 工具名称 → 显示名称映射 */
 export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   // 文件操作
-  file_read:   '读取',
-  file_write:  '写入',
-  file_edit:   '编辑',
+  file_read:   'Read',
+  file_write:  'Write',
+  file_edit:   'Edit',
   // 搜索
-  glob:        '搜索',
-  grep:        '搜索',
+  glob:        'Glob',
+  grep:        'Grep',
   // Shell
-  bash:        '命令',
+  bash:        'Bash',
   // 计划/任务
-  plan_create: '计划',
-  plan_update: '计划',
-  plan_list:   '计划',
-  plan_read:   '计划',
-  todo_write:  '任务',
-  todo_update: '任务',
-  todo_append: '任务',
-  todo_read:   '任务',
-  todo_reset:  '任务',
+  plan_create: 'PlanCreate',
+  plan_update: 'PlanUpdate',
+  plan_list:   'PlanList',
+  plan_read:   'PlanRead',
+  todo_write:  'TodoWrite',
+  todo_update: 'TodoUpdate',
+  todo_append: 'TodoAppend',
+  todo_read:   'TodoRead',
+  todo_reset:  'TodoReset',
   // 网络
-  web_search:  '搜索',
-  web_fetch:   '获取',
+  web_search:  'WebSearch',
+  web_fetch:   'WebFetch',
   // Agent
-  ask_user:    '提问',
-  agent:       '代理',
+  ask_user:    'AskUser',
+  agent:       'Agent',
 }
 
 /**

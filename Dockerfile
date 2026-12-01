@@ -26,13 +26,12 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
 
-# Copy built files from builder
+# Copy built files from builder（web 构建产物输出到 dist/web，已包含在 dist 中）
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/web/dist ./web/dist
 COPY --from=builder /app/bin ./bin
 COPY --from=builder /app/config.example.yaml ./config.example.yaml
 
-# Create data directory for SQLite
+# Create data directory for SQLite / config / sessions
 RUN mkdir -p /app/data
 
 # Create non-root user
@@ -44,13 +43,16 @@ RUN chown -R hrids:hrids /app
 
 USER hrids
 
-# Expose port for gateway mode
-EXPOSE 3000
+# 配置/会话/记忆/日志统一落在 /app/data（可通过卷持久化）
+ENV HRIDS_CONFIG_DIR=/app/data
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "process.exit(0)" || exit 1
+# Gateway 默认端口
+EXPOSE 3282
+
+# Health check：真实探活 /health，而不是空进程检查
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${GATEWAY_PORT:-3282}/health" >/dev/null 2>&1 || exit 1
 
 # Default command
-ENTRYPOINT ["node", "dist/main.js"]
+ENTRYPOINT ["node", "dist/cli/index.js"]
 CMD ["--help"]

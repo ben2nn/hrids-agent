@@ -31,17 +31,16 @@ vi.mock('fs', async (importOriginal) => {
 import {
   saveSessionMeta,
   loadSessionMeta,
-  loadSessionEvents,
   listSessions,
   generateSessionId,
   extractSessionTitle,
 } from '../../src/core/SessionStore.js'
-import type { ConversationEvent } from '../../src/core/ConversationStore.js'
+import type { ChatMessage } from '../../src/core/ConversationStore.js'
 
 describe('SessionStore', () => {
-  const events: ConversationEvent[] = [
-    { type: 'user_message', content: '帮我写一个 hello world', timestamp: '2026-05-12T10:00:00Z' },
-    { type: 'assistant_message', content: 'console.log("Hello World")', timestamp: '2026-05-12T10:00:01Z' },
+  const events: ChatMessage[] = [
+    { role: 'user', content: '帮我写一个 hello world', timestamp: 1 },
+    { role: 'assistant', content: 'console.log("Hello World")', timestamp: 2 },
   ]
 
   describe('generateSessionId', () => {
@@ -66,7 +65,7 @@ describe('SessionStore', () => {
 
     it('无用户消息时返回 undefined', () => {
       const { title, lastUserMessage } = extractSessionTitle([
-        { type: 'assistant_message', content: 'hi', timestamp: '2026-05-12T10:00:00Z' },
+        { role: 'assistant', content: 'hi', timestamp: 1 },
       ])
       expect(title).toBeUndefined()
       expect(lastUserMessage).toBeUndefined()
@@ -75,7 +74,7 @@ describe('SessionStore', () => {
 
   describe('saveSessionMeta / loadSessionMeta', () => {
     it('保存后可以读取元数据', () => {
-      saveSessionMeta('test-session-1', { model: 'claude-sonnet-4-5', eventCount: 2, title: '帮我写一个 hello world' })
+      saveSessionMeta('test-session-1', { model: 'claude-sonnet-4-5', messageCount: 2, title: '帮我写一个 hello world' })
       const meta = loadSessionMeta('test-session-1')
       expect(meta).not.toBeNull()
       expect(meta!.model).toBe('claude-sonnet-4-5')
@@ -88,9 +87,9 @@ describe('SessionStore', () => {
     })
 
     it('更新已有元数据保留 createdAt', () => {
-      saveSessionMeta('test-session-update', { model: 'gpt-4o', eventCount: 1, title: '第一次' })
+      saveSessionMeta('test-session-update', { model: 'gpt-4o', messageCount: 1, title: '第一次' })
       const first = loadSessionMeta('test-session-update')!
-      saveSessionMeta('test-session-update', { model: 'gpt-4o', eventCount: 3, title: '更新后' })
+      saveSessionMeta('test-session-update', { model: 'gpt-4o', messageCount: 3, title: '更新后' })
       const second = loadSessionMeta('test-session-update')!
       expect(second.createdAt).toBe(first.createdAt)
       expect(second.title).toBe('更新后')

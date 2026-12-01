@@ -229,13 +229,19 @@ function detectCycle(allTodos: Todo[]): { hasCycle: boolean; cyclePath: string |
 // ─── todo_write 工具 ──────────────────────────────────────────────────────────
 
 const todoWriteInputSchema = z.strictObject({
-  todos: z.array(z.strictObject({
-    content:    z.string().describe('任务内容'),
-    priority:   z.enum(['high', 'medium', 'low']).describe('优先级'),
-    acceptance: z.array(z.string()).optional().describe('验收标准列表'),
-    dependsOn:  z.array(z.string()).optional().describe('依赖的任务 id 列表'),
-    context:    z.string().optional().describe('任务背景/来源'),
-  })).min(1).describe('任务列表，至少包含一项'),
+  todos: z.preprocess(
+    (val) => {
+      if (!Array.isArray(val)) return val
+      return val.map(({ id: _id, ...rest }) => rest)
+    },
+    z.array(z.strictObject({
+      content:    z.string().describe('任务内容'),
+      priority:   z.enum(['high', 'medium', 'low']).describe('优先级'),
+      acceptance: z.array(z.string()).optional().describe('验收标准列表'),
+      dependsOn:  z.array(z.string()).optional().describe('依赖的任务 id 列表'),
+      context:    z.string().optional().describe('任务背景/来源'),
+    })).min(1).describe('任务列表，至少包含一项'),
+  ),
 })
 
 /**
@@ -293,6 +299,12 @@ export const TodoWriteTool: ToolDef<typeof todoWriteInputSchema> = {
         result: 'denied',
         details: { reason: '任务列表已存在', existingCount: existing.length },
       })
+      // 找到当前执行中的任务，直接给出下一步指令
+      const inProgress = existing.find(t => t.status === 'in_progress')
+      const nextAction = inProgress
+        ? `当前执行中：「${inProgress.content}」（id: ${inProgress.id}）。请继续执行此任务，完成后调用 todo_update(id='${inProgress.id}', status='completed')。`
+        : '没有执行中的任务，请调用 todo_read 查看整体进度。'
+
       return {
         type: 'error',
         message: [
@@ -300,6 +312,8 @@ export const TodoWriteTool: ToolDef<typeof todoWriteInputSchema> = {
           '',
           '当前计划快照：',
           snapshot,
+          '',
+          nextAction,
           '',
           '如需追加新任务，请使用 todo_append。',
           '如需更新任务状态，请使用 todo_update。',
@@ -730,13 +744,19 @@ export const TodoUpdateTool: ToolDef<typeof todoUpdateInputSchema> = {
 // ─── todo_append 工具 ─────────────────────────────────────────────────────────
 
 const todoAppendInputSchema = z.strictObject({
-  todos: z.array(z.strictObject({
-    content:    z.string().describe('任务内容'),
-    priority:   z.enum(['high', 'medium', 'low']).describe('优先级'),
-    acceptance: z.array(z.string()).optional().describe('验收标准列表'),
-    dependsOn:  z.array(z.string()).optional().describe('依赖的任务 id 列表'),
-    context:    z.string().optional().describe('任务背景/来源'),
-  })).min(1).describe('要追加的任务列表，至少包含一项'),
+  todos: z.preprocess(
+    (val) => {
+      if (!Array.isArray(val)) return val
+      return val.map(({ id: _id, ...rest }) => rest)
+    },
+    z.array(z.strictObject({
+      content:    z.string().describe('任务内容'),
+      priority:   z.enum(['high', 'medium', 'low']).describe('优先级'),
+      acceptance: z.array(z.string()).optional().describe('验收标准列表'),
+      dependsOn:  z.array(z.string()).optional().describe('依赖的任务 id 列表'),
+      context:    z.string().optional().describe('任务背景/来源'),
+    })).min(1).describe('要追加的任务列表，至少包含一项'),
+  ),
 })
 
 /**

@@ -7,11 +7,11 @@
 llm:
   fallbacks:
     - provider: xiaomi
-      apiKey: tp-cs8mlagf1xrhy9hxut43nkbdu7rtbzazqzqo3r0el9qocy77
+      apiKey: "<YOUR_API_KEY>"
       models:
         - mimo-v2-pro
     - provider: aliyun
-      apiKey: sk-8d3b65698c8f40a3a9c542c2123e8502
+      apiKey: "<YOUR_API_KEY>"
       models:
         - deepseek-v4-flash
         - qwen3.5-35b-a3b
@@ -28,7 +28,7 @@ llm:
 vision:
   fallbacks:
     - provider: aliyun
-      apiKey: sk-54336ea55e89493688c7819e0c61a95c
+      apiKey: "<YOUR_API_KEY>"
       models:
         - qwen-vl-plus-latest
         - qwen-vl-max
@@ -37,12 +37,12 @@ vision:
 tts:
   fallbacks:
     - provider: xiaomi
-      apiKey: sk-xxxxxxxx
+      apiKey: "<YOUR_API_KEY>"
       models:
         - mimo-v2.5-tts
         - mimo-v2-tts
     - provider: minimax
-      apiKey: sk-xxxxxxxx
+      apiKey: "<YOUR_API_KEY>"
       models:
         - speech-2.8-hd
         - speech-2.8-turbo
@@ -51,7 +51,7 @@ tts:
 stt:
   fallbacks:
     - provider: groq
-      apiKey: gsk_xxxxxxxx
+      apiKey: "<YOUR_API_KEY>"
       models:
         - whisper-large-v3
 
@@ -59,7 +59,7 @@ stt:
 embedding:
   fallbacks:
     - provider: zhipu
-      apiKey: xxxxxxxxxxx
+      apiKey: "<YOUR_API_KEY>"
       models:
         - embedding-3
         - embedding-2
@@ -115,7 +115,7 @@ gateway:
   # 用户列表（配置后前端显示用户名/密码登录界面）
   users:
     - username: admin
-      password: "123456"
+      password: "<CHANGE_ME>"
 
 # 日志级别：debug | info | warn | error
 logging:

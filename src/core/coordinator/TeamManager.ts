@@ -5,6 +5,7 @@ import { MessageBus } from './MessageBus.js'
 import type { LLMProvider } from '../providers/index.js'
 import type { ToolDef } from '../Tool.js'
 import type { AgentProfile } from '../Config.js'
+import type { PermissionManager } from '../PermissionManager.js'
 
 export interface TeamConfig {
   name: string
@@ -34,17 +35,20 @@ export class TeamManager {
   // 当前 TeamManager 绑定的会话 ID（Gateway 模式下有值，CLI 模式下为 undefined）
   // 用于子智能体继承正确的会话级记忆，而非全局记忆
   private sessionId: string | undefined
+  // 父智能体的权限管理器（用于 ask 模式下子智能体启动前的权限确认）
+  private permissions: PermissionManager | undefined
 
-  constructor(provider: LLMProvider, baseTools: ToolDef[], sessionId?: string) {
+  constructor(provider: LLMProvider, baseTools: ToolDef[], sessionId?: string, permissions?: PermissionManager) {
     this.provider = provider
     this.baseTools = baseTools
     this.bus = new MessageBus()
     this.sessionId = sessionId
+    this.permissions = permissions
   }
 
   /** CLI 模式：初始化进程级全局单例 */
-  static init(provider: LLMProvider, baseTools: ToolDef[]): TeamManager {
-    globalTeamManager = new TeamManager(provider, baseTools)
+  static init(provider: LLMProvider, baseTools: ToolDef[], permissions?: PermissionManager): TeamManager {
+    globalTeamManager = new TeamManager(provider, baseTools, undefined, permissions)
     return globalTeamManager
   }
 
@@ -54,8 +58,8 @@ export class TeamManager {
   }
 
   /** Gateway 模式：为指定会话创建独立实例，绑定 sessionId 用于记忆隔离 */
-  static initForSession(sessionId: string, provider: LLMProvider, baseTools: ToolDef[]): TeamManager {
-    const mgr = new TeamManager(provider, baseTools, sessionId)
+  static initForSession(sessionId: string, provider: LLMProvider, baseTools: ToolDef[], permissions?: PermissionManager): TeamManager {
+    const mgr = new TeamManager(provider, baseTools, sessionId, permissions)
     sessionManagers.set(sessionId, mgr)
     return mgr
   }
@@ -145,6 +149,10 @@ export class TeamManager {
 
   getBaseTools(): ToolDef[] {
     return this.baseTools
+  }
+
+  getPermissions(): PermissionManager | undefined {
+    return this.permissions
   }
 
   getTeamStatus(teamName: string): {

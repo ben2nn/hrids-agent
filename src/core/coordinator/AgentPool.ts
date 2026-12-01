@@ -14,6 +14,15 @@ import { loadConfig } from '../Config.js'
 // 默认排除的子智能体工具（可被配置覆盖）
 const DEFAULT_SUB_AGENT_EXCLUDED_TOOLS = new Set(['todo_write', 'todo_update', 'todo_append', 'todo_reset'])
 
+// 子智能体禁止使用的工具：交互类、嵌套智能体类、团队管理类、调度类
+const SUB_AGENT_DENY_LIST = new Set([
+  'ask_user', 'decision',
+  'agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list',
+  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list',
+  'receive_message', 'send_message',
+  'schedule_cron',
+])
+
 /** 从配置或默认值获取工具排除列表 */
 function getDeniedTools(): Set<string> {
   try {
@@ -25,18 +34,19 @@ function getDeniedTools(): Set<string> {
   return DEFAULT_SUB_AGENT_EXCLUDED_TOOLS
 }
 
-/** 获取允许的工具列表 */
+/** 获取允许的工具列表（合并用户配置 denyList + 子智能体专用黑名单） */
 function filterToolsForAgent(
   baseTools: ToolDef[],
   allowedTools?: string[],
   deniedTools?: Set<string>,
 ): ToolDef[] {
-  // 显式传入 allowedTools 时以它为准（最高优先级）
+  // 显式传入 allowedTools 时以它为准，但仍过滤子智能体黑名单
   if (allowedTools) {
-    return baseTools.filter(t => allowedTools.includes(t.name))
+    return baseTools.filter(t => allowedTools.includes(t.name) && !SUB_AGENT_DENY_LIST.has(t.name))
   }
   const denied = deniedTools ?? getDeniedTools()
-  return baseTools.filter(t => !denied.has(t.name))
+  const merged = new Set([...denied, ...SUB_AGENT_DENY_LIST])
+  return baseTools.filter(t => !merged.has(t.name))
 }
 
 // 信号量：替代忙等待轮询，用 Promise 队列实现无 CPU 消耗的并发控制
@@ -48,12 +58,20 @@ class Semaphore {
     this.permits = permits
   }
 
-  async acquire(): Promise<void> {
+  async acquire(timeoutMs = 300_000): Promise<void> {
     if (this.permits > 0) {
       this.permits--
       return
     }
-    await new Promise<void>(resolve => this.queue.push(resolve))
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.queue.indexOf(resolver)
+        if (idx !== -1) this.queue.splice(idx, 1)
+        reject(new Error(`获取并发槽位超时（${timeoutMs / 1000}s），当前池已满`))
+      }, timeoutMs)
+      const resolver = () => { clearTimeout(timer); resolve() }
+      this.queue.push(resolver)
+    })
   }
 
   release(): void {
@@ -243,6 +261,7 @@ export class AgentPool {
       registry: subRegistry,
       permissions,
       maxTurns,
+      subagent: true,
     })
     task.engine = engine
 

@@ -11,7 +11,7 @@ const inputSchema = z.object({
   showLineNumbers: z.boolean().optional().describe('是否显示行号，默认 true'),
 })
 
-const MAX_LINES = 2000
+const MAX_LINES = 200
 const MAX_FILE_SIZE = 1024 * 1024 // 1MB
 
 // 大文件自动预览常量（参考 DeepSeek-Reasonix read_file 设计）
@@ -91,9 +91,17 @@ export function clearFileCache(): void {
 
 export const FileReadTool = buildTool({
   name: 'file_read',
-  description: `读取文件内容。用这个而不是 bash cat。
+  description: `读取文件内容（单次最多 200 行）。用这个而不是 bash cat。
 适用场景：查看代码、配置文件、日志、数据文件
-不适用场景：搜索文件中的文本 → 用 grep | 查找文件路径 → 用 glob`,
+不适用场景：搜索文件中的文本 → 用 grep | 查找文件路径 → 用 glob
+
+读取策略：
+- 不指定范围时：小文件返回全文，大文件（>200行）自动返回 head+tail+导出轮廓
+- 需要更多内容时用 startLine/endLine 分段读取，每次最多 200 行
+- 先读轮廓确定感兴趣的区域，再用 range 精确读取
+- 不确定文件路径时，先用 glob 找到文件再读取
+
+⚠️ 禁止凭记忆声称"该文件不存在"或"没有这个函数"——必须先搜索验证。`,
   inputSchema,
   readonly: true,
   stormExempt: true,  // 只读操作，豁免风暴检测
@@ -159,8 +167,8 @@ export const FileReadTool = buildTool({
         const omitted = totalLines - PREVIEW_HEAD_LINES - PREVIEW_TAIL_LINES
 
         const preview = [
-          `# 文件预览: ${input.path} (${totalLines} 行)`,
-          `# 使用 startLine/endLine 参数读取特定范围\n`,
+          `(${input.path} lines 1-${PREVIEW_HEAD_LINES}, ${totalLines - PREVIEW_TAIL_LINES + 1}-${totalLines} of ${totalLines} total)`,
+          `# 使用 startLine/endLine 参数分段读取\n`,
           ...head.map((line, i) => fmtLine(i + 1, line)),
           `\n... 省略 ${omitted} 行 ...\n`,
           ...tail.map((line, i) => fmtLine(totalLines - PREVIEW_TAIL_LINES + i + 1, line)),
@@ -182,22 +190,27 @@ export const FileReadTool = buildTool({
       const showNums = input.showLineNumbers !== false
       const lineNumWidth = String(endIdx).length
 
+      const lineRange = `(${input.path} lines ${startIdx + 1}-${endIdx})`
+
       let output: string
       if (showNums) {
-        output = lines
+        const body = lines
           .map((line, i) => {
             const lineNum = String(startIdx + i + 1).padStart(lineNumWidth, ' ')
             return `${lineNum} │ ${line}`
           })
           .join('\n')
+        output = `${lineRange}\n${body}`
       } else {
-        output = lines.join('\n')
+        output = `${lineRange}\n${lines.join('\n')}`
       }
 
       // 截断提示
-      const truncated = endIdx < totalLines && input.endLine === undefined
+      const truncated = endIdx < totalLines
       if (truncated) {
-        output += `\n\n[文件共 ${totalLines} 行，已显示第 ${startIdx + 1}-${endIdx} 行。使用 startLine/endLine 读取其余部分]`
+        const nextStart = endIdx + 1
+        const nextEnd = Math.min(nextStart + MAX_LINES - 1, totalLines)
+        output += `\n\n[文件共 ${totalLines} 行，已显示第 ${startIdx + 1}-${endIdx} 行。继续读取: startLine=${nextStart}, endLine=${nextEnd}]`
       }
 
       return { type: 'success', output }

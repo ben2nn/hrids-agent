@@ -12,7 +12,7 @@ import type {
 // ── 常量 ────────────────────────────────────────────────────────
 
 /** 单条 tool_result 内容截断上限 */
-export const MAX_TOOL_RESULT_CHARS = 12000
+export const MAX_TOOL_RESULT_CHARS = 4000
 
 /**
  * 截断工具结果：head+tail 策略
@@ -20,18 +20,18 @@ export const MAX_TOOL_RESULT_CHARS = 12000
  */
 export function truncateToolResult(content: string, maxChars: number): string {
   if (content.length <= maxChars) return content
-  const tailReserve = 1024
+  const tailReserve = Math.min(512, Math.floor(maxChars * 0.15))
   const headChars = maxChars - tailReserve
   const head = content.slice(0, headChars)
   const tail = content.slice(-tailReserve)
-  return `${head}\n\n... [已截断 ${content.length - maxChars} 字符] ...\n\n${tail}`
+  return `${head}\n\n... [已截断 ${content.length - maxChars} 字符，共 ${content.length} 字符] ...\n\n${tail}`
 }
 
 /** 旧 tool_result 超过此字符数时替换为占位符 */
-const PRUNE_THRESHOLD = 800
+const PRUNE_THRESHOLD = 500
 const PRUNED_PLACEHOLDER = '[旧工具输出已清除以节省上下文空间]'
 /** 所有 tool_result 的总字符预算 */
-const TOTAL_RESULT_BUDGET = 60000
+const TOTAL_RESULT_BUDGET = 30000
 /** 保护最近 N 条消息的 tool_result 不被 prune */
 const PRUNE_PROTECT_COUNT = 40
 /** 保护最近 N 条消息的图片不被替换 */

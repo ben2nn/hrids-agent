@@ -16,7 +16,12 @@ export const GlobTool = buildTool({
 优势：比 bash find/ls 更快、更安全、跨平台兼容，是查找文件的首选工具
 
 不适用场景：读取文件内容 → 用 file_read | 搜索文件内容 → 用 grep
-             问候/闲聊 → 不需要任何工具`,
+             问候/闲聊 → 不需要任何工具
+
+使用建议：
+- 不确定文件位置时，先用宽泛模式（如 **/*.ts）缩小范围
+- 结果过多时，用更具体的模式或 path 参数限定目录
+- 找到文件后，用 file_read 查看内容`,
   inputSchema,
   readonly: true,
   stormExempt: true,  // 只读操作，豁免风暴检测

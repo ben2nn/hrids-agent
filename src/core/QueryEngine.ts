@@ -17,6 +17,9 @@ import { projectForDisplay, projectForLLM, estimateEventTokens, applyToolResultB
 import { StormBreaker } from './StormBreaker.js'
 import { EventBridge } from './EventBridge.js'
 import { ToolExecutor } from './ToolExecutor.js'
+import { RequestRuntime } from '../runtime/llm/request-runtime.js'
+import { ToolPipeline } from '../runtime/tools/pipeline.js'
+import { captureToolStep } from '../runtime/tools/tool-step.js'
 import type { RuntimeEvent } from './RuntimeEvent.js'
 import {
   DEFAULT_MAX_TOKENS,
@@ -24,6 +27,7 @@ import {
   DEFAULT_AUTO_COMPACT_THRESHOLD,
   ABSOLUTE_MAX_MULTIPLIER,
   BUDGET_WARN_RATIO,
+  SUB_AGENT_TOOL_TIMEOUT_MS,
   MAX_OUTPUT_TOKENS_RECOVERY_LIMIT,
   MAX_INTENT_RECOVERY_LIMIT,
 } from './engine-constants.js'
@@ -140,6 +144,8 @@ export interface QueryEngineConfig {
   uploadsDir?: string
   sessionId?: string
   resumed?: boolean
+  /** 标记为子智能体实例，禁用 maxTurns 无限覆盖并使用更短的工具超时 */
+  subagent?: boolean
 }
 
 export class QueryEngine {
@@ -162,6 +168,10 @@ export class QueryEngine {
 
   /** ToolExecutor — 工具执行生命周期 */
   private toolExecutor: ToolExecutor
+  /** RequestRuntime — LLM 请求生命周期（M1） */
+  private requestRuntime: RequestRuntime
+  /** ToolPipeline — 工具批调度（M2） */
+  private toolPipeline: ToolPipeline
 
   constructor(config: QueryEngineConfig, store?: ConversationStore) {
     this.config = config
@@ -179,8 +189,11 @@ export class QueryEngine {
         getStormBreaker: () => this.stormBreaker,
         getOnPermissionRequest: () => this.onPermissionRequest ?? undefined,
         onTodoSnapshotRefresh: (snapshot) => { this.activeTodoSnapshot = snapshot },
+        defaultToolTimeoutMs: config.subagent ? SUB_AGENT_TOOL_TIMEOUT_MS : undefined,
       },
     )
+    this.requestRuntime = new RequestRuntime(config.provider)
+    this.toolPipeline = new ToolPipeline(this.toolExecutor)
 
     // 写入 session_opened 事件
     const events = new EventBridge(this.store, [])
@@ -322,11 +335,7 @@ ${contentToSummarize}
     maxBudgetUsd: number | undefined,
     events: EventBridge,
   ): AsyncGenerator<RuntimeEvent | { type: '__llm_result__'; fullText: string; thinkingText: string; thinkingSignature?: string; toolCalls: Array<{ id: string; name: string; input: unknown }>; hitMaxOutputTokens: boolean }> {
-    let fullText = ''
-    let thinkingText = ''
-    let thinkingSignature: string | undefined
-    const toolCalls: Array<{ id: string; name: string; input: unknown }> = []
-    let hitMaxOutputTokens = false
+    let result: import('../runtime/contracts.js').LlmResult | undefined
 
     const isPlanMode = this.config.permissions.getMode() === 'plan'
     const toolsForLLM = this.chatMode
@@ -335,47 +344,52 @@ ${contentToSummarize}
 
     log.debug('调用 LLM stream', { model: this.config.provider.model, turn: turns })
 
+    const liveTodo = buildLiveTodoContext(this.activeTodoSnapshot)
+    const systemPromptForThisTurn = liveTodo
+      ? [...this.config.systemPrompt, liveTodo]
+      : this.config.systemPrompt
+
+    const rawMessages = projectForLLM(this.store.getMessages())
+
+    const { messages: afterOldPrune, prunedIds: oldPruned } = pruneOldToolResults(rawMessages)
+    const { messages: afterBudget, prunedIds: budgetPruned } = applyToolResultBudget(afterOldPrune)
+    const projectedMessages = pruneOldImageBlocks(afterBudget)
+
+    for (const id of oldPruned) this.store.markToolCallPruned(id)
+    for (const id of budgetPruned) this.store.markToolCallPruned(id)
+
+    const llmStartTime = Date.now()
+    events.modelTurnStarted(this.config.provider.model, this.config.provider.name ?? 'unknown')
+
     try {
-      const liveTodo = buildLiveTodoContext(this.activeTodoSnapshot)
-      const systemPromptForThisTurn = liveTodo
-        ? [...this.config.systemPrompt, liveTodo]
-        : this.config.systemPrompt
+      for await (const item of this.requestRuntime.stream({
+        messages: projectedMessages as import('./providers/types.js').ChatMessage[],
+        tools: toolsForLLM,
+        systemPrompt: systemPromptForThisTurn,
+        maxTokens: this.config.maxTokens ?? DEFAULT_MAX_TOKENS,
+        signal: this.abortController.signal,
+        requestId: this.currentRequestId ?? `req-${Date.now()}`,
+      })) {
+        if (item.type === 'result') {
+          result = item.result
+          break
+        }
 
-      const rawMessages = projectForLLM(this.store.getMessages())
-
-      const { messages: afterOldPrune, prunedIds: oldPruned } = pruneOldToolResults(rawMessages)
-      const { messages: afterBudget, prunedIds: budgetPruned } = applyToolResultBudget(afterOldPrune)
-      const projectedMessages = pruneOldImageBlocks(afterBudget)
-
-      for (const id of oldPruned) this.store.markToolCallPruned(id)
-      for (const id of budgetPruned) this.store.markToolCallPruned(id)
-
-      const llmStartTime = Date.now()
-      events.modelTurnStarted(this.config.provider.model, this.config.provider.name ?? 'unknown')
-
-      for await (const chunk of this.config.provider.stream(
-        projectedMessages as import('./providers/types.js').ChatMessage[],
-        toolsForLLM,
-        systemPromptForThisTurn,
-        this.config.maxTokens ?? DEFAULT_MAX_TOKENS,
-        this.abortController.signal,
-      )) {
-        if (this.abortController.signal.aborted) break
-
+        const chunk = item.chunk
         if (chunk.type === 'thinking_delta' && chunk.delta) {
-          thinkingText += chunk.delta
-          modelLog.write('[stream] thinking_delta', { len: chunk.delta.length, total: thinkingText.length })
+          modelLog.write('[stream] thinking_delta', { len: chunk.delta.length })
           events.thinkingDelta(chunk.delta)
         } else if (chunk.type === 'text_delta' && chunk.delta) {
-          fullText += chunk.delta
-          modelLog.write('[stream] text_delta', { len: chunk.delta.length, total: fullText.length })
+          modelLog.write('[stream] text_delta', { len: chunk.delta.length })
           events.textDelta(chunk.delta)
         } else if (chunk.type === 'tool_call' && chunk.toolCall) {
-          toolCalls.push(chunk.toolCall)
           modelLog.write('[stream] tool_call', { name: chunk.toolCall.name, id: chunk.toolCall.id })
         } else if (chunk.type === 'done') {
-          if (chunk.thinkingSignature) thinkingSignature = chunk.thinkingSignature
-          modelLog.write('[stream] provider done', { fullTextLen: fullText.length, thinkingLen: thinkingText.length, toolCalls: toolCalls.length })
+          modelLog.write('[stream] provider done', {
+            fullTextLen: result?.fullText.length ?? 0,
+            toolCalls: result?.toolCalls.length ?? 0,
+            thinkingSignature: !!chunk.thinkingSignature,
+          })
         } else if (chunk.type === 'usage' && chunk.usage) {
           this.costs.add({
             inputTokens: chunk.usage.inputTokens,
@@ -389,8 +403,6 @@ ${contentToSummarize}
             events.budgetExceeded(costUsd, maxBudgetUsd)
             return
           }
-        } else if (chunk.type === 'stop_reason' && chunk.stopReason === 'max_tokens') {
-          hitMaxOutputTokens = true
         }
       }
 
@@ -412,7 +424,30 @@ ${contentToSummarize}
       return
     }
 
-    yield { type: '__llm_result__', fullText, thinkingText, thinkingSignature, toolCalls, hitMaxOutputTokens }
+    if (result?.error) {
+      const errMsg = result.error.message
+      log.error('LLM 请求失败', { turn: turns, error: errMsg, code: result.error.code })
+      events.error(`LLM 请求失败: ${errMsg}`, !this.abortController.signal.aborted)
+      events.interrupted('error', `LLM 请求失败: ${errMsg}`)
+      if (!this.abortController.signal.aborted) {
+        const recoveryMsg = `[系统提示] 上次执行因错误中断: ${errMsg}。请从中断处继续完成任务。`
+        this.store.appendMessage({
+          role: 'user', content: recoveryMsg,
+          timestamp: Date.now(), requestId: this.currentRequestId ?? undefined,
+        })
+        events.userMessage(recoveryMsg, 'user')
+      }
+      return
+    }
+
+    yield {
+      type: '__llm_result__',
+      fullText: result?.fullText ?? '',
+      thinkingText: result?.thinkingText ?? '',
+      thinkingSignature: result?.thinkingSignature,
+      toolCalls: result?.toolCalls ?? [],
+      hitMaxOutputTokens: result?.finishReason === 'max_tokens',
+    }
   }
 
   // ── 心跳协议 ─────────────────────────────────────────────────────
@@ -465,7 +500,7 @@ ${contentToSummarize}
     if (intentRecoveryCount < MAX_INTENT_RECOVERY_LIMIT && turns < maxTurns && isIntentDeclaration(fullText)) {
       const newCount = intentRecoveryCount + 1
       log.info('检测到意图声明，注入继续指令', { turn: turns, recovery: newCount, textLen: fullText.length })
-      const recoveryMsg = '[系统内部] 你刚才只表达了意图但没有实际执行。请立即调用工具完成任务，不要输出计划或意图声明，直接开始执行。'
+      const recoveryMsg = `[系统内部] 你刚才只说了「${fullText.slice(0, 50)}」但没有调用任何工具。这是第 ${newCount}/${MAX_INTENT_RECOVERY_LIMIT} 次提醒。必须立即调用工具（如 file_read / file_edit / bash），禁止输出计划或意图声明。`
       this.store.appendMessage({
         role: 'user', content: recoveryMsg,
         timestamp: Date.now(), requestId: this.currentRequestId ?? undefined,
@@ -608,31 +643,24 @@ ${contentToSummarize}
     }
 
     const isCraftMode = this.config.permissions.getMode() === 'craft'
-    const maxTurns = isCraftMode ? Infinity : (this.config.maxTurns ?? DEFAULT_MAX_TURNS)
+    // 子智能体始终使用有限轮次，craft 模式无限轮次仅对主智能体生效
+    const maxTurns = (!this.config.subagent && isCraftMode) ? Infinity : (this.config.maxTurns ?? DEFAULT_MAX_TURNS)
 
-    log.debug('run 开始', { messageCount: this.store.getMessageCount(), estimatedTokens: this.getEstimatedTokens(), maxTurns: isCraftMode ? 'unlimited' : maxTurns })
+    log.debug('run 开始', { messageCount: this.store.getMessageCount(), estimatedTokens: this.getEstimatedTokens(), maxTurns: (!this.config.subagent && isCraftMode) ? 'unlimited' : maxTurns, subagent: !!this.config.subagent })
 
     const maxBudgetUsd = this.config.maxBudgetUsd
     const autoCompactThreshold = this.config.autoCompactThreshold ?? DEFAULT_AUTO_COMPACT_THRESHOLD
+    // 分级 auto-compact 阈值（占 autoCompactThreshold 的比例）
+    const COMPACT_LEVELS = [
+      { ratio: 0.5, keepRecent: 0.5, name: 'normal' },
+      { ratio: 0.7, keepRecent: 0.3, name: 'aggressive' },
+      { ratio: 0.9, keepRecent: 0, name: 'emergency' },
+    ] as const
+    let lastCompactLevel = -1  // 已触发的最高 compact 级别（-1=未触发）
     let turns = 0
     let lastKnownInputTokens = 0
     let maxOutputTokensRecoveryCount = 0
     let intentRecoveryCount = 0
-
-    // 事件队列（工具执行 → 主循环）
-    type QueueItem = { event: RuntimeEvent } | { done: true; toolCallId: string; result?: ContentBlock }
-    let queueResolve: (() => void) | null = null
-    const eventQueue: QueueItem[] = []
-    const waitQueue = (): Promise<void> => new Promise<void>(resolve => { queueResolve = resolve })
-    const pushQueue = (item: QueueItem): void => {
-      eventQueue.push(item)
-      if (queueResolve) { queueResolve(); queueResolve = null }
-    }
-    const drainQueue = (): QueueItem[] => {
-      const items = [...eventQueue]
-      eventQueue.length = 0
-      return items
-    }
 
     try {
       while (turns < maxTurns) {
@@ -646,7 +674,7 @@ ${contentToSummarize}
           messageCount: this.store.getMessageCount(),
           estimatedTokens: this.getEstimatedTokens(),
           lastKnownInputTokens,
-          maxTurns: isCraftMode ? 'unlimited' : maxTurns,
+          maxTurns: (!this.config.subagent && isCraftMode) ? 'unlimited' : maxTurns,
         })
 
         // 成本预算检查
@@ -662,20 +690,43 @@ ${contentToSummarize}
           }
         }
 
-        // autocompact
+        // 分级 autocompact
         const tokenCount = lastKnownInputTokens > 0
           ? lastKnownInputTokens
           : this.getEstimatedTokens()
         const latestHasImage = this.store.getLatestPreprocessed() !== null
-        const absoluteMaxTokens = autoCompactThreshold * ABSOLUTE_MAX_MULTIPLIER
-        if ((!latestHasImage && tokenCount > autoCompactThreshold) || tokenCount > absoluteMaxTokens) {
+
+        // 找到当前应触发的最高级别 compact
+        let targetLevel = -1
+        for (let i = COMPACT_LEVELS.length - 1; i >= 0; i--) {
+          const threshold = autoCompactThreshold * COMPACT_LEVELS[i].ratio
+          if ((!latestHasImage && tokenCount > threshold) || tokenCount > autoCompactThreshold * ABSOLUTE_MAX_MULTIPLIER) {
+            targetLevel = i
+            break
+          }
+        }
+
+        // 仅当达到更高级别时才触发（避免重复 compact 同一级别）
+        if (targetLevel > lastCompactLevel) {
+          const level = COMPACT_LEVELS[targetLevel]
+          log.info(`auto-compact 触发: ${level.name}（tokens: ${tokenCount}, 阈值: ${Math.round(autoCompactThreshold * level.ratio)}）`)
           events.compactStart()
           for (const ev of drainRuntimeBuffer()) yield ev
+
           const summary = await this.generateCompactSummary()
           if (this.onBeforeCompact) {
             try { await this.onBeforeCompact(summary) } catch { /* 归档失败不阻断压缩 */ }
           }
-          this.compactHistory(summary, events)
+
+          if (level.keepRecent === 0) {
+            // emergency: 全量替换（与原逻辑一致）
+            this.compactHistory(summary, events)
+          } else {
+            // normal/aggressive: 保留最近 N% 的消息，只 compact 旧消息
+            this.compactHistoryPartial(summary, level.keepRecent, events)
+          }
+
+          lastCompactLevel = targetLevel
           lastKnownInputTokens = 0
           events.compactDone(summary)
           for (const ev of drainRuntimeBuffer()) yield ev
@@ -689,8 +740,6 @@ ${contentToSummarize}
         let hitMaxOutputTokens = false
         let llmError = false
 
-        const inFlight = new Map<string, { resolve: (block?: ContentBlock) => void }>()
-
         try {
           for await (const ev of this.streamOneTurn(turns, maxBudgetUsd, events)) {
             if ('type' in ev && ev.type === '__llm_result__') {
@@ -699,6 +748,9 @@ ${contentToSummarize}
               thinkingSignature = ev.thinkingSignature
               toolCalls.push(...ev.toolCalls)
               hitMaxOutputTokens = ev.hitMaxOutputTokens
+              // 从 CostTracker 同步实际 API token 用量，确保 auto-compact 基于真实数据
+              const apiInputTokens = this.costs.getUsage().inputTokens
+              if (apiInputTokens > 0) lastKnownInputTokens = apiInputTokens
             } else if (ev.type === 'error') {
               yield ev
               exitStatus = 'error'
@@ -720,44 +772,105 @@ ${contentToSummarize}
           // drain RuntimeBuffer
           for (const ev of drainRuntimeBuffer()) yield ev
 
-          // ★ 关键：对流式期间收到的 tool_call 立即启动工具执行
-          for (const tc of toolCalls) {
-            if (inFlight.has(tc.id)) continue
-            let resolveRef: (block?: ContentBlock) => void = () => {}
-            inFlight.set(tc.id, { resolve: (block) => resolveRef(block) })
-            void (async () => {
-              let resultBlock: ContentBlock | undefined
-              try {
-                const result = await this.toolExecutor.execute(tc)
-                resultBlock = result.block
-                // 立即持久化工具结果到 messages.jsonl，防止崩溃/中止导致数据丢失
-                if (resultBlock?.type === 'tool_result') {
+          // LLM 流结束后先写入 assistant 消息（含 tool_calls），再启动工具执行。
+          // 这样 messages.jsonl 的顺序始终是 user → assistant(tool_calls) → tool(result)，
+          // 避免快速工具的结果先于 assistant 落盘，导致下一次投影时消息顺序非法。
+          const cleanText = fullText
+            .replace(HEARTBEAT_DONE, '')
+            .replace(HEARTBEAT_CONTINUE, '')
+            .trim()
+
+          if (cleanText || thinkingText || toolCalls.length > 0) {
+            const assistantMsg: ChatMessage = {
+              role: 'assistant',
+              content: cleanText || null,
+              thinking: thinkingText || undefined,
+              thinkingSignature: thinkingSignature || undefined,
+              tool_calls: toolCalls.length > 0
+                ? toolCalls.map(tc => ({ id: tc.id, name: tc.name, input: tc.input }))
+                : undefined,
+              timestamp: Date.now(),
+              requestId,
+            }
+            this.store.appendMessage(assistantMsg)
+            modelLog.write('[run] 写入 assistant ChatMessage', {
+              textLen: cleanText.length, thinkingLen: thinkingText.length, toolCount: toolCalls.length,
+            })
+          }
+
+          events.assistantMessage(
+            cleanText,
+            thinkingText || undefined,
+            toolCalls.length > 0 ? toolCalls.length : undefined,
+          )
+
+          if (!cleanText && !thinkingText && toolCalls.length === 0) {
+            modelLog.write('[run] 跳过写入（无内容）', { fullTextLen: fullText.length, cleanTextLen: cleanText.length, thinkingLen: thinkingText.length })
+          }
+
+          if (hasImageBlocks && turns === 1) {
+            this.store.setLatestPreprocessed(null)
+          }
+
+          // ★ 工具按 ToolStep 快照执行：并行批次并发、串行批次顺序；结果即时落盘。
+          if (toolCalls.length > 0) {
+            this.toolPipeline.reset()
+            const toolStep = captureToolStep(this.config.registry)
+            const iterator = this.toolPipeline.execute(toolCalls, toolStep, {
+              signal: this.abortController.signal,
+              requestId,
+              onResult: (toolResult) => {
+                // Pipeline 合成的错误（未知工具/重复/中止）没有经过 ToolExecutor，补发 tool_start/tool_end
+                if (toolResult.synthetic) {
+                  events.toolStart(toolResult.call.id, toolResult.call.name, toolResult.call.input, `工具 ${toolResult.call.name}`)
+                  events.toolEnd(toolResult.call.id, toolResult.call.name, {
+                    type: 'error',
+                    message: toolResult.errorSummary ?? '工具调用失败',
+                  })
+                  events.toolResult(
+                    toolResult.call.id,
+                    toolResult.call.name,
+                    0,
+                    toolResult.status === 'abort' ? 'abort' : 'err',
+                    undefined,
+                    toolResult.errorSummary,
+                  )
+                }
+                // 立即持久化工具结果，防止崩溃/中止导致数据丢失
+                if (toolResult.block.type === 'tool_result') {
                   this.store.appendMessage({
                     role: 'tool',
-                    tool_call_id: tc.id,
-                    name: tc.name,
-                    content: resultBlock.content,
-                    is_error: resultBlock.is_error === true,
+                    tool_call_id: toolResult.call.id,
+                    name: toolResult.call.name,
+                    content: toolResult.block.content,
+                    is_error: toolResult.block.is_error === true,
                     timestamp: Date.now(),
                     requestId,
                   })
                 }
-              } catch { /* 工具执行异常 */ }
-              pushQueue({ done: true, toolCallId: tc.id, result: resultBlock })
-            })()
-          }
+              },
+            })[Symbol.asyncIterator]()
 
-          // 交错 yield：有工具事件就先 yield
-          for (const item of drainQueue()) {
-            if ('event' in item) yield item.event
-            if ('done' in item) {
-              inFlight.get(item.toolCallId)?.resolve(item.result)
-              inFlight.delete(item.toolCallId)
+            // 每 100ms 抽取一次运行时事件，保证工具执行期间 UI 仍可观察
+            let pendingNext = iterator.next()
+            while (true) {
+              const raced = await Promise.race([
+                pendingNext.then(result => ({ kind: 'next' as const, result })),
+                new Promise<{ kind: 'tick' }>(resolve => setTimeout(() => resolve({ kind: 'tick' }), 100)),
+              ])
+
+              if (raced.kind === 'tick') {
+                for (const ev of drainRuntimeBuffer()) yield ev
+                continue
+              }
+              if (raced.result.done) break
+              for (const ev of drainRuntimeBuffer()) yield ev
+              pendingNext = iterator.next()
             }
-          }
 
-          // drain RuntimeBuffer（工具执行产生的事件）
-          for (const ev of drainRuntimeBuffer()) yield ev
+            // drain RuntimeBuffer（工具执行产生的事件）
+            for (const ev of drainRuntimeBuffer()) yield ev
+          }
 
         } catch (err) {
           const errMsg = String(err)
@@ -777,44 +890,6 @@ ${contentToSummarize}
         }
         if (llmError || exitStatus === 'budget_exceeded') break
 
-        // LLM 流结束后，写入 assistant_message
-        const cleanText = fullText
-          .replace(HEARTBEAT_DONE, '')
-          .replace(HEARTBEAT_CONTINUE, '')
-          .trim()
-
-        if (cleanText || thinkingText || toolCalls.length > 0) {
-          const assistantMsg: ChatMessage = {
-            role: 'assistant',
-            content: cleanText || null,
-            thinking: thinkingText || undefined,
-            thinkingSignature: thinkingSignature || undefined,
-            tool_calls: toolCalls.length > 0
-              ? toolCalls.map(tc => ({ id: tc.id, name: tc.name, input: tc.input }))
-              : undefined,
-            timestamp: Date.now(),
-            requestId,
-          }
-          this.store.appendMessage(assistantMsg)
-          modelLog.write('[run] 写入 assistant ChatMessage', {
-            textLen: cleanText.length, thinkingLen: thinkingText.length, toolCount: toolCalls.length,
-          })
-        }
-
-        events.assistantMessage(
-          cleanText,
-          thinkingText || undefined,
-          toolCalls.length > 0 ? toolCalls.length : undefined,
-        )
-
-        if (!cleanText && !thinkingText && toolCalls.length === 0) {
-          modelLog.write('[run] 跳过写入（无内容）', { fullTextLen: fullText.length, cleanTextLen: cleanText.length, thinkingLen: thinkingText.length })
-        }
-
-        if (hasImageBlocks && turns === 1) {
-          this.store.setLatestPreprocessed(null)
-        }
-
         // 无工具调用：心跳判定
         if (toolCalls.length === 0) {
           const heartbeat = this.resolveHeartbeat(fullText, hitMaxOutputTokens, maxOutputTokensRecoveryCount, intentRecoveryCount, turns, maxTurns, events)
@@ -826,20 +901,7 @@ ${contentToSummarize}
           break
         }
 
-        // ★ 等待所有后台工具完成，yield 剩余事件
-        while (inFlight.size > 0) {
-          // 竞态保护：队列中可能已有结果（pushQueue 在 waitQueue 之前被调用）
-          if (eventQueue.length === 0) await waitQueue()
-          for (const item of drainQueue()) {
-            if ('event' in item) yield item.event
-            if ('done' in item) {
-              // 工具结果已在回调中立即持久化（appendMessage），此处仅清理 inFlight
-              inFlight.delete(item.toolCallId)
-            }
-          }
-          // drain RuntimeBuffer
-          for (const ev of drainRuntimeBuffer()) yield ev
-        }
+        // 工具结果已在 ToolPipeline 执行过程中即时落盘与 drain
         if (this.abortController.signal.aborted) break
       }
 
@@ -957,7 +1019,10 @@ ${contentToSummarize}
 
   setChatMode(on: boolean) { this.chatMode = on }
   setSystemPrompt(prompt: string[]) { this.config.systemPrompt = prompt }
-  setProvider(provider: LLMProvider) { this.config.provider = provider }
+  setProvider(provider: LLMProvider) {
+    this.config.provider = provider
+    this.requestRuntime.setProvider(provider)
+  }
   getTools(): readonly ToolDef[] { return this.config.registry.getAll() }
 
   compactHistory(summary: string, events?: EventBridge) {
@@ -965,6 +1030,49 @@ ${contentToSummarize}
       { role: 'user', content: `[上下文压缩摘要]\n${summary}`, timestamp: Date.now(), requestId: this.currentRequestId ?? undefined },
       { role: 'assistant', content: '', timestamp: Date.now(), requestId: this.currentRequestId ?? undefined },
     ])
+    if (events) {
+      events.sessionCompacted(summary)
+      events.assistantMessage('')
+    }
+    try {
+      this.activeTodoSnapshot = loadTodos()
+    } catch {
+      // 读取失败保持原快照
+    }
+  }
+
+  /**
+   * 部分压缩：用摘要替换旧消息，保留最近 keepRatio 比例的消息。
+   * keepRatio=0.5 表示保留最近 50% 的消息，只 compact 旧的 50%。
+   */
+  compactHistoryPartial(summary: string, keepRatio: number, events?: EventBridge) {
+    const allMessages = this.store.getMessages()
+    const keepCount = Math.max(2, Math.floor(allMessages.length * keepRatio))
+    // 压缩边界必须落在完整的消息组上：如果保留区以 tool 结果开头，
+    // 向前回退到对应的 assistant(tool_calls)，避免产生孤立的 tool 消息。
+    let keepStart = Math.max(0, allMessages.length - keepCount)
+    while (keepStart > 0 && allMessages[keepStart]?.role === 'tool') {
+      keepStart--
+    }
+    const oldMessages = allMessages.slice(0, keepStart)
+    const recentMessages = allMessages.slice(keepStart)
+
+    // 构建摘要消息 + 最近消息
+    const summaryMsg: ChatMessage = {
+      role: 'user',
+      content: `[上下文压缩摘要 — 已压缩 ${oldMessages.length} 条消息]\n${summary}`,
+      timestamp: Date.now(),
+      requestId: this.currentRequestId ?? undefined,
+    }
+    const placeholderAssistant: ChatMessage = {
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+      requestId: this.currentRequestId ?? undefined,
+    }
+
+    this.store.replaceMessages([summaryMsg, placeholderAssistant, ...recentMessages])
+
     if (events) {
       events.sessionCompacted(summary)
       events.assistantMessage('')

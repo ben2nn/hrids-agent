@@ -57,7 +57,7 @@ function parseInline(text: string): TextSegment[] {
     }
 
     // 普通文本（取到下一个特殊字符）
-    const nextSpecial = remaining.search(/[`*\[]/)
+    const nextSpecial = remaining.search(/[`*]|\[/)
     if (nextSpecial === -1) {
       segments.push({ text: remaining })
       break

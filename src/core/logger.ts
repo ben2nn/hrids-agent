@@ -1,10 +1,7 @@
 // 结构化日志系统 —— 支持级别控制、JSON 格式、文件持久化
 import { existsSync, mkdirSync, appendFileSync, statSync, renameSync, readdirSync, unlinkSync } from 'fs'
-import { createRequire } from 'module'
 import { homedir } from 'os'
 import { join } from 'path'
-
-const _require = createRequire(import.meta.url)
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
@@ -17,28 +14,40 @@ export interface LogEntry {
   [key: string]: unknown
 }
 
-const LOG_DIR = join(homedir(), '.hrids', 'logs')
-const LOG_FILE = join(LOG_DIR, 'agent.log')
+// 日志目录跟随配置目录，支持 HRIDS_CONFIG_DIR 覆盖（测试沙箱/容器部署）
+function getLogDir(): string {
+  const override = process.env.HRIDS_CONFIG_DIR?.trim()
+  return join(override || join(homedir(), '.hrids'), 'logs')
+}
+function getLogFile(): string {
+  return join(getLogDir(), 'agent.log')
+}
+function getModelLogFile(): string {
+  return join(getLogDir(), 'model-calls.log')
+}
 // 单个日志文件上限 10MB，超出后轮转
 const MAX_LOG_BYTES = 10 * 1024 * 1024
 
 function ensureLogDir() {
-  if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true })
+  const dir = getLogDir()
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 }
 
 const MAX_BAK_FILES = 3
 
 function rotateIfNeeded() {
   try {
-    if (existsSync(LOG_FILE) && statSync(LOG_FILE).size > MAX_LOG_BYTES) {
-      renameSync(LOG_FILE, LOG_FILE + '.' + Date.now() + '.bak')
+    const logFile = getLogFile()
+    const logDir = getLogDir()
+    if (existsSync(logFile) && statSync(logFile).size > MAX_LOG_BYTES) {
+      renameSync(logFile, logFile + '.' + Date.now() + '.bak')
       // 清理超过上限的旧 .bak 文件
-      const bakFiles = readdirSync(LOG_DIR)
+      const bakFiles = readdirSync(logDir)
         .filter(f => f.endsWith('.bak'))
         .sort()
       while (bakFiles.length > MAX_BAK_FILES) {
         const oldest = bakFiles.shift()!
-        try { unlinkSync(join(LOG_DIR, oldest)) } catch { /* 忽略 */ }
+        try { unlinkSync(join(logDir, oldest)) } catch { /* 忽略 */ }
       }
     }
   } catch { /* 轮转失败不影响主流程 */ }
@@ -50,17 +59,17 @@ class Logger {
   private get serverMode() { return !!process.env.AGENT_SERVER_MODE }
 
   constructor() {
-    // 优先从 config.yaml 读取，其次环境变量，最后默认 info
+    // 构造阶段只读取环境变量，避免在 logger 初始化时触发配置加载（可能产生 I/O/循环依赖）。
+    // config.yaml 中的 logging.level 由 Config.loadConfig() 通过 setLevel() 应用。
     let level: LogLevel = 'info'
-    try {
-      // 延迟 import 避免循环依赖，且 logger 在 config 加载前就可能被使用
-      const { loadConfig } = _require('./Config.js') as { loadConfig: () => { logLevel?: LogLevel } }
-      level = loadConfig().logLevel ?? 'info'
-    } catch {
-      const envLevel = process.env.LOG_LEVEL as LogLevel | undefined
-      if (envLevel && LEVEL_RANK[envLevel] !== undefined) level = envLevel
-    }
+    const envLevel = process.env.LOG_LEVEL as LogLevel | undefined
+    if (envLevel && LEVEL_RANK[envLevel] !== undefined) level = envLevel
     this.minLevel = level
+  }
+
+  /** 由配置系统在加载 config.yaml 后调用，应用 logging.level */
+  setLevel(level: LogLevel): void {
+    if (LEVEL_RANK[level] !== undefined) this.minLevel = level
   }
 
   private write(level: LogLevel, msg: string, meta?: Record<string, unknown>) {
@@ -86,7 +95,7 @@ class Logger {
     try {
       ensureLogDir()
       rotateIfNeeded()
-      appendFileSync(LOG_FILE, line + '\n', 'utf-8')
+      appendFileSync(getLogFile(), line + '\n', 'utf-8')
     } catch { /* 文件写入失败不影响主流程 */ }
   }
 
@@ -113,19 +122,20 @@ export type { ChildLogger }
 export const logger = new Logger()
 
 // ── 模型调用专用日志（独立文件，不受 logLevel 限制，始终写入） ──────────
-const MODEL_LOG_FILE = join(LOG_DIR, 'model-calls.log')
 const MODEL_MAX_BYTES = 20 * 1024 * 1024
 
 function rotateModelLog() {
   try {
-    if (existsSync(MODEL_LOG_FILE) && statSync(MODEL_LOG_FILE).size > MODEL_MAX_BYTES) {
-      renameSync(MODEL_LOG_FILE, MODEL_LOG_FILE + '.' + Date.now() + '.bak')
-      const bakFiles = readdirSync(LOG_DIR)
+    const modelLogFile = getModelLogFile()
+    const logDir = getLogDir()
+    if (existsSync(modelLogFile) && statSync(modelLogFile).size > MODEL_MAX_BYTES) {
+      renameSync(modelLogFile, modelLogFile + '.' + Date.now() + '.bak')
+      const bakFiles = readdirSync(logDir)
         .filter(f => f.startsWith('model-calls.log.') && f.endsWith('.bak'))
         .sort()
       while (bakFiles.length > 2) {
         const oldest = bakFiles.shift()!
-        try { unlinkSync(join(LOG_DIR, oldest)) } catch { /* 忽略 */ }
+        try { unlinkSync(join(logDir, oldest)) } catch { /* 忽略 */ }
       }
     }
   } catch { /* 轮转失败不影响主流程 */ }
@@ -137,7 +147,7 @@ export const modelLog = {
     try {
       ensureLogDir()
       rotateModelLog()
-      appendFileSync(MODEL_LOG_FILE, JSON.stringify(entry) + '\n', 'utf-8')
+      appendFileSync(getModelLogFile(), JSON.stringify(entry) + '\n', 'utf-8')
     } catch { /* 忽略 */ }
   },
 }

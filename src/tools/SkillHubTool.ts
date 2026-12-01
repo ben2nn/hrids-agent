@@ -3,16 +3,13 @@
 // 技能安装后放入 ~/.hrids/skills/，由 SkillRegistry 自动加载
 
 import { z } from 'zod'
-import { createRequire } from 'module'
 import { readFileSync, existsSync, writeFileSync, mkdirSync, cpSync, rmSync } from 'fs'
 import { resolve, join } from 'path'
 import type { ToolDef, ToolResult } from '../core/Tool.js'
 import { auditLog } from '../core/audit.js'
 import { invalidateFileCache } from './FileReadTool.js'
 import { getGlobalCwd } from '../core/cwd.js'
-import { getConfigDir } from '../core/Config.js'
-
-const _require = createRequire(import.meta.url)
+import { getConfigDir, loadConfig, saveConfig } from '../core/Config.js'
 
 // ─────────────────────────────────────────────
 // 常量与辅助
@@ -30,7 +27,6 @@ function getProjectSkillsDir(): string {
 }
 
 function getSkillHubConfig() {
-  const { loadConfig } = _require('../core/Config.js') as typeof import('../core/Config.js')
   return loadConfig().skillHub ?? {}
 }
 
@@ -166,8 +162,6 @@ export const SkillHubConfigTool: ToolDef<typeof configSchema> = {
   },
 
   async execute(input) {
-    const { loadConfig, saveConfig } = _require('../core/Config.js') as typeof import('../core/Config.js')
-
     if (input.action === 'get') {
       const cfg = loadConfig().skillHub ?? {}
       return {

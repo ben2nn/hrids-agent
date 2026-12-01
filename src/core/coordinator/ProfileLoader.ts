@@ -200,9 +200,11 @@ export function listProfiles(inlineProfiles?: AgentProfile[]): AgentProfile[] {
 
   const profiles: AgentProfile[] = [...(inlineProfiles ?? [])]
 
-  // 从各目录加载
+  // 从各目录加载。
+  // initProfileLoader 的目录顺序是 [项目级, 全局, 额外目录]，
+  // 后加载的覆盖先加载的，因此这里反转顺序，保证项目级最终胜出。
   if (_profileLoaderDirs) {
-    for (const dir of _profileLoaderDirs) {
+    for (const dir of [..._profileLoaderDirs].reverse()) {
       const loaded = loadProfilesFromDir(dir)
       for (const p of loaded) {
         const existingIdx = profiles.findIndex(ep => ep.name === p.name)

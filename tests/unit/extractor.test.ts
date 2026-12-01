@@ -16,6 +16,20 @@ describe('extractMemories', () => {
     expect(results[0].type).toBe('preference')
   })
 
+  it('识别 decision 类型（中文关键词）', () => {
+    const text = '我们决定采用 SQLite 作为本地存储方案，因为它无需额外服务，而且支持向量扩展，这是团队评审后的技术决策。'
+    const results = extractMemories(text)
+    expect(results.length).toBeGreaterThan(0)
+    expect(results.some(r => r.type === 'decision')).toBe(true)
+  })
+
+  it('识别 preference 类型（中文关键词）', () => {
+    const text = '我偏好使用 TypeScript 严格模式进行开发，规范是所有模块都要开启 strict，禁止使用 any 类型。'
+    const results = extractMemories(text)
+    expect(results.length).toBeGreaterThan(0)
+    expect(results.some(r => r.type === 'preference')).toBe(true)
+  })
+
   it('识别 milestone 类型（英文关键词）', () => {
     const text = "Finally got it working! The authentication module is now shipped and deployed to production. Figured out the root cause of the performance issue and it works perfectly now."
     const results = extractMemories(text)

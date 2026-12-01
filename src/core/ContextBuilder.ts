@@ -197,7 +197,7 @@ export async function buildSystemContext(basePrompt: string[], cwd?: string, ses
       '  dir / type / echo / findstr / tasklist / ipconfig\n' +
       '需要 shell 特性（管道、重定向、&&）时用 cmd.exe 包装：\n' +
       '  cmd.exe /d /s /c "dir /b && echo done"\n' +
-      '  cmd.exe /d /s /c "findstr /s /i \"error\" *.log"\n' +
+      '  cmd.exe /d /s /c "findstr /s /i "error" *.log"\n' +
       'PowerShell cmdlet 不是独立可执行文件，必须通过 powershell.exe 调用：\n' +
       '  powershell.exe -Command "Get-ChildItem -Recurse *.ts"\n' +
       '  powershell.exe -Command "Get-Process | Where-Object CPU -gt 100"\n' +
