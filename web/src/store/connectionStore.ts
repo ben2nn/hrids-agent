@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { setGatewayConfig, checkHealthStatus, login } from '../lib/gateway.js'
 
-// localStorage 键名
+// sessionStorage 键名（减少 token 持久化面；生产建议改为 HttpOnly Cookie）
 const STORAGE_KEY_TOKEN = 'hrids_auth_token'
 
 interface ConnectionState {
@@ -20,7 +20,7 @@ interface ConnectionState {
    */
   needsLogin: boolean
 
-  /** 保存连接配置到 localStorage，并同步更新 gateway.ts 内部配置 */
+  /** 保存连接配置到 sessionStorage，并同步更新 gateway.ts 内部配置 */
   setConfig: (url: string, token: string) => void
 
   /**
@@ -31,7 +31,7 @@ interface ConnectionState {
    */
   checkConnection: () => Promise<void>
 
-  /** 从 localStorage 恢复上次保存的连接配置 */
+  /** 从 sessionStorage 恢复上次保存的连接配置 */
   loadFromStorage: () => void
 
   /**
@@ -52,11 +52,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   needsLogin: false,
 
   setConfig(url: string, token: string) {
-    // 只有非空 token 才持久化到 localStorage
+    // 只有非空 token 才持久化到 sessionStorage
     if (token) {
-      localStorage.setItem(STORAGE_KEY_TOKEN, token)
+      sessionStorage.setItem(STORAGE_KEY_TOKEN, token)
     } else {
-      localStorage.removeItem(STORAGE_KEY_TOKEN)
+      sessionStorage.removeItem(STORAGE_KEY_TOKEN)
     }
     setGatewayConfig(url, token)
     set({ gatewayUrl: url, authToken: token })
@@ -72,7 +72,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         set({ isConnected: false, needsLogin: true })
       } else if (status === 'unauthorized') {
         // token 已失效，清除后要求重新登录
-        localStorage.removeItem(STORAGE_KEY_TOKEN)
+        sessionStorage.removeItem(STORAGE_KEY_TOKEN)
         setGatewayConfig(
           typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3282',
           ''
@@ -89,7 +89,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   loadFromStorage() {
-    const savedToken = localStorage.getItem(STORAGE_KEY_TOKEN)
+    const savedToken = sessionStorage.getItem(STORAGE_KEY_TOKEN)
     if (savedToken) {  // 非空字符串才恢复
       const url = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3282'
       get().setConfig(url, savedToken)
@@ -101,7 +101,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     try {
       setGatewayConfig(url, '')
       const token = await login(username, password)
-      // token 非空（token 模式或 login/JWT 模式）：持久化到 localStorage
+      // token 非空（token 模式或 login/JWT 模式）：持久化到 sessionStorage
       // token 为空（无鉴权模式）：不持久化，但标记已连接
       get().setConfig(url, token)
       set({ isConnected: true, needsLogin: false })
@@ -115,7 +115,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   logout() {
-    localStorage.removeItem(STORAGE_KEY_TOKEN)
+    sessionStorage.removeItem(STORAGE_KEY_TOKEN)
     setGatewayConfig(get().gatewayUrl, '')
     set({ authToken: '', isConnected: false, needsLogin: true })
   },

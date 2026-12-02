@@ -21,6 +21,12 @@ export type ServerMessage =
   | { type: 'error'; requestId: string; message: string; timestamp: number }
   | { type: 'budget_exceeded'; requestId?: string; message: string; timestamp: number }
   | { type: 'history_cleared'; requestId?: string; timestamp: number }
+  | { type: 'queued'; position: number; timestamp?: number }
+  | { type: 'steer_queued'; content: string; timestamp?: number }
+  | { type: 'queue_status'; nextTurn: number; nextStep: number; inject: number; notify?: number; timestamp?: number }
+  | { type: 'session_status'; status: 'ready' | 'busy' | 'starting' | 'stopped'; busy: boolean; queue: { nextTurn: number; nextStep: number; inject: number; notify?: number }; timestamp?: number }
+  | { type: 'queue_cleared'; timestamp?: number }
+  | { type: 'agent_notification'; taskId: string; content: string; timestamp?: number }
   | {
       type: 'decision_request'
       requestId?: string
@@ -60,6 +66,9 @@ export interface MessageAttachment {
 
 export type ClientMessage =
   | { type: 'message'; content: string; attachments?: MessageAttachment[] }
+  | { type: 'steer'; content: string; attachments?: MessageAttachment[] }
+  | { type: 'queue' }
+  | { type: 'status' }
   | { type: 'abort' }
   | { type: 'user_reply'; answer: string }
   | { type: 'decision_reply'; answer: string }

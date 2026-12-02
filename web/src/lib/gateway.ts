@@ -224,7 +224,7 @@ export async function saveFileContent(sessionId: string, path: string, content: 
 // ─── 文件预览（Word / Excel） ──────────────────────────────────────────────
 
 export type FilePreviewResult =
-  | { type: 'html'; html: string }
+  | { type: 'text'; text: string }
   | { type: 'table'; sheets: Array<{ name: string; headers: string[]; rows: string[][] }> }
 
 /** 预览 Word/Excel 文件，后端转换后返回 HTML 或表格数据 */
