@@ -120,6 +120,14 @@ describe('QueryEngine', () => {
       expect(engine.getHistory()[0].content).toBe('新历史')
     })
 
+    it('setSessionId 只切换标识，不清空当前消息', () => {
+      const engine = new QueryEngine(makeConfig(makeTextProvider('ok')))
+      engine.store.appendMessage({ role: 'user', content: '保留' })
+      engine.setSessionId('new-session')
+      expect(engine.store.getMessages()).toHaveLength(1)
+      expect(engine.store.getMessages()[0].content).toBe('保留')
+    })
+
     it('compactHistory 压缩为摘要消息', () => {
       const engine = new QueryEngine(makeConfig(makeTextProvider('ok')))
       engine.compactHistory('这是摘要内容')
@@ -196,6 +204,39 @@ describe('QueryEngine', () => {
       ])
 
       expect(engine.isRunning()).toBe(false)
+    }, 5000)
+
+    it('abort 后下一次 run 使用新的 AbortSignal，可正常执行', async () => {
+      let calls = 0
+      const provider = {
+        model: 'mock',
+        async *stream(_h: unknown, _t: unknown, _s: unknown, _m: unknown, signal?: AbortSignal) {
+          calls++
+          if (calls === 1) {
+            while (!signal?.aborted) {
+              await new Promise(r => setTimeout(r, 10))
+              yield { type: 'text_delta', delta: '.' }
+            }
+            return
+          }
+          yield { type: 'text_delta', delta: 'recovered' }
+          yield { type: 'done' }
+        },
+      } as unknown as LLMProvider
+
+      const engine = new QueryEngine(makeConfig(provider))
+      const first = engine.run('first')
+      first.next()
+      await new Promise(r => setTimeout(r, 50))
+      engine.abort()
+      await Promise.race([
+        (async () => { for await (const _ of first) { /* drain */ } })(),
+        new Promise(r => setTimeout(r, 2000)),
+      ])
+      expect(engine.isRunning()).toBe(false)
+
+      const events = await collectEvents(engine.run('second'))
+      expect(events.some(e => e.type === 'text_delta' && e.delta === 'recovered')).toBe(true)
     }, 5000)
   })
 

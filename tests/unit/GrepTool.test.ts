@@ -13,10 +13,10 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
 
-vi.mock('../../src/tools/BashTool.js', () => ({
+vi.mock('../../src/core/cwd.js', () => ({
   getGlobalCwd: vi.fn(() => tmpDir),
   setGlobalCwd: vi.fn(),
-  BashTool: {},
+  runWithCwd: vi.fn((_cwd: string, fn: () => unknown) => fn()),
 }))
 
 import { GrepTool } from '../../src/tools/GrepTool.js'
@@ -81,5 +81,21 @@ describe('GrepTool', () => {
 
   it('readonly 为 true', () => {
     expect(GrepTool.readonly).toBe(true)
+  })
+
+  it('拒绝高风险回溯正则', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'a.txt'), 'aaaa')
+    const result = await GrepTool.execute({ pattern: '(a+)+$', path: tmpDir })
+    expect(result.type).toBe('error')
+    expect((result as { type: 'error'; message: string }).message).toContain('回溯')
+  })
+
+  it('maxResults 上限被钳制为 500', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'many.txt'), Array.from({ length: 600 }, (_, i) => `match-${i}`).join('\n'))
+    const result = await GrepTool.execute({ pattern: 'match-', path: tmpDir, maxResults: 99999 })
+    expect(result.type).toBe('success')
+    const lines = (result as { type: 'success'; output: string }).output
+      .split('\n').filter(l => l.includes('many.txt'))
+    expect(lines.length).toBeLessThanOrEqual(500)
   })
 })

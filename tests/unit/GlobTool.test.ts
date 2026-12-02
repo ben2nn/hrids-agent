@@ -82,4 +82,13 @@ describe('GlobTool', () => {
     const files = output.split('\n')
     expect(files).toEqual(['a.txt', 'm.txt', 'z.txt'])
   })
+
+  it('limit 限制返回数量', async () => {
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(tmpDir, `f${i}.txt`), '')
+    const result = await GlobTool.execute({ pattern: '*.txt', limit: 3 })
+    expect(result.type).toBe('success')
+    const output = (result as { type: 'success'; output: string }).output
+    expect(output.split('\n').filter(l => l.endsWith('.txt')).length).toBe(3)
+    expect(output).toContain('已截断')
+  })
 })

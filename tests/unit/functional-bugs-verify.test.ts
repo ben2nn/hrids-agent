@@ -5,7 +5,7 @@
  * 该文件已改写为**当前期望行为**的回归测试，避免测试继续锁定已修复的 bug。
  */
 import { describe, it, expect } from 'vitest'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -71,12 +71,15 @@ describe('ConversationStore 持久化', () => {
         { role: 'assistant', content: '', timestamp: 3 },
       ])
 
-      const file = join(dir, 'messages.jsonl')
+      const file = join(dir, 'session.jsonl')
       expect(existsSync(file)).toBe(true)
       expect(existsSync(file + '.tmp')).toBe(false)
-      const lines = readFileSync(file, 'utf-8').trim().split('\n')
-      expect(lines.some(l => l.includes('summary'))).toBe(true)
-      expect(lines.some(l => l.includes('"old"'))).toBe(false)
+
+      const reloaded = new ConversationStore()
+      reloaded.loadFromDisk(dir)
+      const contents = reloaded.getMessages().map(m => m.content)
+      expect(contents).toContain('summary')
+      expect(contents).not.toContain('old')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

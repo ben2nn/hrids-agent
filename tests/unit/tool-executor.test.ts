@@ -15,6 +15,7 @@ function makeExecutor(opts: {
   mode?: 'ask' | 'craft' | 'plan'
   signal?: AbortSignal
   defaultToolTimeoutMs?: number
+  onPermissionRequest?: (req: { toolName: string; description: string; isReadonly: boolean }) => Promise<boolean>
 }) {
   const store = new ConversationStore()
   const runtime: RuntimeEvent[] = []
@@ -29,9 +30,10 @@ function makeExecutor(opts: {
       getAbortSignal: () => opts.signal ?? new AbortController().signal,
       getStormBreaker: () => stormBreaker,
       defaultToolTimeoutMs: opts.defaultToolTimeoutMs,
+      getOnPermissionRequest: () => opts.onPermissionRequest,
     },
   )
-  return { executor, store, runtime }
+  return { executor, store, runtime, permissions }
 }
 
 function successTool(name = 'ok', readonly = true): ToolDef {
@@ -175,5 +177,51 @@ describe('ToolExecutor', () => {
 
     expect(result.status).toBe('err')
     expect(String((result.block as { content: string }).content)).toContain('boom!')
+  })
+
+  // ── 权限收敛：规则层先行，UI 回调只处理规则未决的请求 ──────────────
+
+  it('craft 模式下注册了 UI 回调也不再弹窗，直接放行', async () => {
+    const writeTool = successTool('craft-writer', false)
+    const uiAsk = vi.fn(async () => true)
+    const { executor } = makeExecutor({ tools: [writeTool], mode: 'craft', onPermissionRequest: uiAsk })
+    const result = await executor.execute({ id: 'tc1', name: 'craft-writer', input: {} })
+
+    expect(result.status).toBe('ok')
+    expect(uiAsk).not.toHaveBeenCalled()
+  })
+
+  it('ask 模式下 alwaysDeny 规则优先于 UI 回调，回调不被调用', async () => {
+    const writeTool = successTool('rule-deny-writer', false)
+    const { executor, permissions } = makeExecutor({
+      tools: [writeTool],
+      mode: 'ask',
+      onPermissionRequest: vi.fn(async () => true), // 即使 UI 想放行
+    })
+    try {
+      await permissions.denyPermanent('rule-deny-writer')
+      const result = await executor.execute({ id: 'tc1', name: 'rule-deny-writer', input: {} })
+
+      expect(result.status).toBe('err')
+      expect(String((result.block as { content: string }).content)).toContain('权限规则拒绝')
+      expect(String((result.block as { content: string }).content)).toContain('rule-deny-writer')
+    } finally {
+      permissions.clearRules('rule-deny-writer')
+    }
+  })
+
+  it('ask 模式规则未决时 UI 回调裁决，批准后写入会话批准', async () => {
+    const writeTool = successTool('ask-writer', false)
+    const uiAsk = vi.fn(async () => true)
+    const { executor } = makeExecutor({ tools: [writeTool], mode: 'ask', onPermissionRequest: uiAsk })
+
+    const first = await executor.execute({ id: 'tc1', name: 'ask-writer', input: {} })
+    expect(first.status).toBe('ok')
+    expect(uiAsk).toHaveBeenCalledTimes(1)
+
+    // 第二次调用命中会话批准，不再询问
+    const second = await executor.execute({ id: 'tc2', name: 'ask-writer', input: {} })
+    expect(second.status).toBe('ok')
+    expect(uiAsk).toHaveBeenCalledTimes(1)
   })
 })

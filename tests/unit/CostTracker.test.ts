@@ -31,9 +31,32 @@ describe('CostTracker', () => {
     expect(t.getCostUsd()).toBe(0)
   })
 
+  it('内置价目表未收录的模型按 provider 注册表定价兜底', () => {
+    // mimo-v2-pro 不在 MODEL_PRICING 中，但 xiaomi.yaml 声明了 inputPrice=1.0 / outputPrice=4.0
+    const t = new CostTracker('mimo-v2-pro')
+    t.add({ inputTokens: 1_000_000, outputTokens: 1_000_000 })
+    expect(t.getCostUsd()).toBeCloseTo(5, 4) // $1 + $4
+  })
+
+  it('注册表兜底对带日期后缀的模型名按最长前缀匹配', () => {
+    // claude-3-5-sonnet-20241022 走内置表；这里验证注册表路径的前缀匹配不干扰已有行为
+    const t = new CostTracker('claude-sonnet-4-5-20260101')
+    t.add({ inputTokens: 1_000_000, outputTokens: 0 })
+    expect(t.getCostUsd()).toBeCloseTo(3, 4)
+  })
+
   it('前缀匹配模型名（带日期后缀）', () => {
     const t = new CostTracker('claude-3-5-sonnet-20241022')
     t.add({ inputTokens: 1_000_000, outputTokens: 0 })
+    expect(t.getCostUsd()).toBeCloseTo(3, 4)
+  })
+
+  it('setModel 后按新模型定价计算（FallbackProvider 切换同步）', () => {
+    const t = new CostTracker('deepseek-chat') // input $0.07/M
+    t.add({ inputTokens: 1_000_000 })
+    expect(t.getCostUsd()).toBeCloseTo(0.07, 4)
+
+    t.setModel('claude-sonnet-4-5') // input $3/M
     expect(t.getCostUsd()).toBeCloseTo(3, 4)
   })
 

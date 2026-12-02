@@ -9,8 +9,8 @@ describe('checkWritePath', () => {
     expect(checkWritePath('src/index.ts', cwd)).toEqual({ safe: true })
   })
 
-  it('普通绝对路径安全', () => {
-    expect(checkWritePath('/tmp/test.txt', cwd)).toEqual({ safe: true })
+  it('工作目录外的绝对路径不再放行', () => {
+    expect(checkWritePath('/tmp/test.txt', cwd).safe).toBe(false)
   })
 
   it('拦截 $ 变量展开', () => {
@@ -31,11 +31,11 @@ describe('checkWritePath', () => {
     expect((result as { safe: false; reason: string }).reason).toContain('tilde')
   })
 
-  it('允许 ~/ 深层子目录路径', () => {
+  it('工作目录外的 ~/ 路径不再放行', () => {
     // ~/file 会被拦截因为 dirname(homedir/file) === homedir
     expect(checkWritePath('~/test.txt', cwd).safe).toBe(false)
-    // ~/subdir/file 应该安全
-    expect(checkWritePath('~/documents/test.txt', cwd).safe).toBe(true)
+    // ~/subdir/file 位于 cwd 外，同样被工作目录边界拒绝
+    expect(checkWritePath('~/documents/test.txt', cwd).safe).toBe(false)
   })
 
   it('禁止写入主目录根层级', () => {
@@ -65,9 +65,9 @@ describe('checkWritePath', () => {
     expect(checkWritePath('~-/dir', cwd).safe).toBe(false)
   })
 
-  it('~/ 深层子目录安全', () => {
+  it('~/ 深层子目录在工作目录外仍被拒绝', () => {
     const result = checkWritePath('~/documents/project/test.txt', cwd)
-    expect(result.safe).toBe(true)
+    expect(result.safe).toBe(false)
   })
 })
 

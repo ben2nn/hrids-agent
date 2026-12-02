@@ -71,6 +71,14 @@ describe('Gateway（无鉴权）', () => {
     expect(goneRes.status).toBe(404)
   })
 
+  it('拒绝非法 resume 会话 ID', async () => {
+    const res = await gateway.fetch('/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ ...OLLAMA_SESSION, resume: '../../evil' }),
+    })
+    expect(res.status).toBe(400)
+  })
+
   it('访问不存在的会话返回 404', async () => {
     const res = await gateway.fetch('/sessions/no-such-session')
     expect(res.status).toBe(404)

@@ -14,11 +14,11 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
 
-// mock BashTool 的 getGlobalCwd，让 FileReadTool 使用临时目录
-vi.mock('../../src/tools/BashTool.js', () => ({
+// mock 工作目录，让文件工具使用临时目录
+vi.mock('../../src/core/cwd.js', () => ({
   getGlobalCwd: vi.fn(() => tmpDir),
   setGlobalCwd: vi.fn(),
-  BashTool: {},
+  runWithCwd: vi.fn((_cwd: string, fn: () => unknown) => fn()),
 }))
 
 // mock audit 日志，避免写磁盘
