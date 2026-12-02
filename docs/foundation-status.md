@@ -2,6 +2,7 @@
 
 > 日期：2026-12-01
 > 对应计划：地基工程（大规模测试与稳定性修订）
+> 说明：本文件记录地基阶段的指标快照；后续 M0–M8 进展与最新指标见 [runtime-migration-status.md](./runtime-migration-status.md)，未实现项影响分析见 [impact-analysis.md](./impact-analysis.md)。
 
 ## 1. 本轮完成
 

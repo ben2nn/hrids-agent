@@ -2,16 +2,17 @@
 
 > 更新日期：2026-12-01
 > 本文件只记录**已知且暂未修复**的问题；已修复项见 `docs/defect-triage.md`。
+> 当前整体完成度、未实现项与影响分级见 [impact-analysis.md](./impact-analysis.md)。
+> 2026-12-01 已修复：K-4（子 Agent 文件租约 key）、K-5（Provider 错误脱敏）、K-9（SkillHub 命令执行）、K-10（Bash 只读绕过）、K-11（Profile 注入），详见 [runtime-migration-status.md](./runtime-migration-status.md)。
 
 ## 高优先级（建议下一阶段处理）
 
 | 编号 | 问题 | 影响 | 建议 |
 |------|------|------|------|
 | K-1 | ~~双入口并存~~ | 已统一为 `dist/cli/index.js`（bin、start、Docker）；`src/main.ts` 保留为 legacy 源码，不再被入口引用 | — |
-| K-2 | `web/` 与 `hrids-agent-ui/` 两套前端 | 维护成本翻倍、体验不一致 | 明确主客户端；Tauri 复用 `web/` 构建产物 |
+| K-2 | ~~`web/` 与 `hrids-agent-ui/` 两套前端~~ | 已收敛：Tauri/`hrids-agent-ui` 已移除，`web/` 为唯一前端 | — |
 | K-3 | Gateway 只注册 `agent`，CLI 注册 5 个子智能体工具 | Gateway 无法使用 `agent_spawn/agent_wait/agent_cancel/agent_list` | 统一工具注册清单，按模式裁剪而非按入口裁剪 |
-| K-4 | 子智能体文件租约释放 key 不一致 | 同文件后续操作可能被阻塞 | 统一 lease key；补充并发写测试 |
-| K-5 | Provider 错误响应仅截断未脱敏 | 日志/前端可能泄露上下文片段 | 统一 `sanitizeError()`，只保留状态码/错误类型 |
+| ~~K-4~~ | ~~子智能体文件租约释放 key 不一致~~ | 已修复：文件工具使用 RuntimeScope.agentId，任务结束按 task id 释放 | — |
 
 ## 中优先级
 
@@ -19,9 +20,9 @@
 |------|------|------|------|
 | K-6 | `prunedToolCallIds` 只写不读 | 死代码 | 删除或在展示层使用 |
 | K-7 | 记忆向量写入 fire-and-forget | JSONL 与向量索引可能不一致 | 增加重试队列与一致性校验命令 |
-| K-9 | SkillHub 使用 `execSync` 拼接命令 | 命令注入面（输入来源受限） | 改 `execFileSync` + 参数数组 |
-| K-10 | Bash 只读命令判定可能被复合命令绕过 | 可能跳过权限确认 | 增加管道/子 shell/重定向专项测试 |
-| K-11 | Profile description 直接进入系统提示 | 恶意 profile 可注入指令 | 外部文本用边界标记包裹 |
+| ~~K-9~~ | ~~SkillHub 使用 `execSync` 拼接命令~~ | 已修复：`execFileSync` + slug 校验 | — |
+| ~~K-10~~ | ~~Bash 只读命令判定可能被复合命令绕过~~ | 已修复：重定向/后台/命令替换不视为只读 | — |
+| ~~K-11~~ | ~~Profile description 直接进入系统提示~~ | 已修复：外部字段边界标记包裹 | — |
 | K-12 | 压缩归档失败时仍继续压缩 | 极端情况下历史归档不完整 | 归档失败时暂停压缩并上报 |
 
 ## 低优先级 / 技术债

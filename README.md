@@ -96,26 +96,21 @@ Docker 部署支持以下环境变量：
 
 ### 配置
 
-首次运行自动生成 `~/.hrids-agent/config.json`，也可手动初始化：
+首次运行自动生成 `~/.hrids/config.yaml`，也可手动初始化：
 
 ```bash
 npm run dev -- init
 ```
 
-复制 `config.example.json` 到 `~/.hrids-agent/config.json` 并填入 API Key：
+复制 `config.example.yaml` 到 `~/.hrids/config.yaml` 并填入 API Key：
 
-```json
-{
-  "llm": {
-    "fallbacks": [
-      {
-        "provider": "aliyun",
-        "apiKey": "sk-xxxxxxxx",
-        "models": ["qwen-plus"]
-      }
-    ]
-  }
-}
+```yaml
+llm:
+  fallbacks:
+    - provider: aliyun
+      apiKey: "sk-xxxxxxxx"
+      models:
+        - qwen-plus
 ```
 
 ### 启动
@@ -193,6 +188,7 @@ npm run gateway
 | `--provider` | 显式指定提供商 | 自动识别 |
 | `--api-key` | API Key | 配置文件 |
 | `--craft` | 自主执行模式，无需确认 | — |
+| `--auto-approve` | 非交互模式下自动批准所有工具调用（危险） | — |
 | `--plan` | 计划模式，只读 | — |
 | `-p, --print` | 非交互模式，执行后退出 | — |
 | `--server` | Server 模式（NDJSON stdin） | — |
@@ -201,7 +197,7 @@ npm run gateway
 | `--resume` | 恢复指定会话 | 自动恢复 |
 | `--new-session` | 强制创建新会话 | — |
 | `--list-sessions` | 列出历史会话 | — |
-| `--cwd` | 设置工作目录 | `~/.hrids-agent/work/` |
+| `--cwd` | 设置工作目录 | `~/.hrids/work/` |
 
 ---
 
@@ -318,7 +314,7 @@ npm run gateway
 | `craft` | `--craft` | 自主执行，无需确认，无轮次上限 |
 | `plan` | `--plan` | 只读模式，写操作一律拒绝 |
 
-权限规则持久化在 `~/.hrids-agent/permission-rules.json`，支持细粒度控制：
+权限规则持久化在 `~/.hrids/permission-rules.json`，支持细粒度控制：
 
 ```json
 {
@@ -387,7 +383,7 @@ allowed-tools: [file_read, bash]
 
 ```
 {项目}/.agent/skills/<name>/SKILL.md    # 项目级
-~/.hrids-agent/skills/<name>/SKILL.md   # 用户级
+~/.hrids/skills/<name>/SKILL.md   # 用户级
 src/skills/bundled/                      # 内置
 ```
 
@@ -401,7 +397,7 @@ src/skills/bundled/                      # 内置
 
 支持两种配置方式：
 
-**方式一：config.json**
+**方式一：config.yaml**
 
 ```json
 {
@@ -486,15 +482,15 @@ Gateway 模式自动托管前端（React + Vite），浏览器打开 `http://127
 - 提交信息遵循 Conventional Commits
 ```
 
-支持三个位置：`{cwd}/AGENT.md` > `{cwd}/.hrids/AGENT.md` > `~/.hrids-agent/AGENT.md`
+支持三个位置：`{cwd}/AGENT.md` > `{cwd}/.hrids/AGENT.md` > `~/.hrids/AGENT.md`
 
 ---
 
 ## 数据目录
 
 ```
-~/.hrids-agent/
-├── config.json            # 全局配置
+~/.hrids/
+├── config.yaml            # 全局配置
 ├── mcp.json               # MCP 服务器配置
 ├── permission-rules.json  # 权限规则
 ├── crons.json             # 定时任务
@@ -547,7 +543,8 @@ npm run lint
 
 ```
 src/
-├── main.ts               # 入口，CLI 定义
+├── cli/
+│   └── index.ts          # 入口，CLI 定义
 ├── core/                  # 核心引擎
 │   ├── QueryEngine.ts     # 执行循环（LLM → 工具 → 循环）
 │   ├── Config.ts          # 配置加载/规范化
