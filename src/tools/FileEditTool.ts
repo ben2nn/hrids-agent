@@ -1,10 +1,9 @@
 import { readFileSync, writeFileSync, existsSync } from 'fs'
-import { resolve } from 'path'
 
 /** 检查目录是否在 git 仓库中（向上查找 .git 目录） */
 function isGitRepo(dir: string): boolean {
   try {
-    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: dir, stdio: 'ignore', timeout: 5000 })
     return true
   } catch {
     return false
@@ -14,9 +13,9 @@ import { execFileSync } from 'child_process'
 import { z } from 'zod'
 import { buildTool } from '../core/Tool.js'
 import { auditLog } from '../core/audit.js'
-import { checkWritePath } from '../core/pathSafety.js'
+import { resolveSafeToolPath } from '../core/pathSafety.js'
 import { getGlobalCwd } from '../core/cwd.js'
-import { getCurrentAgentName } from '../core/coordinator/agentContext.js'
+import { getCurrentAgentId } from '../core/coordinator/agentContext.js'
 import { getFileLeaseManager } from '../core/FileLeaseManager.js'
 import { invalidateFileCache } from './FileReadTool.js'
 
@@ -49,9 +48,12 @@ export const FileEditTool = buildTool({
 
   async execute(input) {
     const cwd = getGlobalCwd()
+    const agentName = getCurrentAgentId()
+    const releaseLease = () => {
+      if (agentName) getFileLeaseManager().release(agentName, input.path)
+    }
 
     // 文件租约检查（仅子智能体需要，主智能体跳过）
-    const agentName = getCurrentAgentName()
     if (agentName) {
       const lease = getFileLeaseManager()
       const result = lease.acquire(agentName, input.path, '编辑文件')
@@ -63,16 +65,17 @@ export const FileEditTool = buildTool({
       }
     }
 
-    // 路径安全检查
-    const safety = checkWritePath(input.path, cwd)
+    // 路径安全检查（realpath + 工作目录边界）
+    const safety = resolveSafeToolPath(input.path, cwd, { write: true })
     if (!safety.safe) {
+      releaseLease()
       auditLog({ action: 'file_edit', resource: input.path, result: 'error', details: { error: safety.reason } })
       return { type: 'error', message: safety.reason }
     }
 
-    // 相对路径基于当前工作目录（persistentCwd）解析，绝对路径保持不变
-    const filePath = resolve(cwd, input.path)
+    const filePath = safety.path
     if (!existsSync(filePath)) {
+      releaseLease()
       return { type: 'error', message: `文件不存在: ${filePath}` }
     }
 
@@ -87,9 +90,11 @@ export const FileEditTool = buildTool({
       }
 
       if (count === 0) {
+        releaseLease()
         return { type: 'error', message: '未找到要替换的字符串' }
       }
       if (count > 1) {
+        releaseLease()
         return { type: 'error', message: `找到 ${count} 处匹配，oldStr 必须唯一` }
       }
 
@@ -99,8 +104,11 @@ export const FileEditTool = buildTool({
       // 仅在 git 仓库中执行，避免非仓库目录下无谓的 30s 超时等待
       if (isGitRepo(cwd)) {
         try {
-          execFileSync('git', ['add', input.path], { cwd, stdio: 'ignore' })
-          execFileSync('git', ['commit', '-m', `file_edit: ${input.path}`], { cwd, stdio: 'ignore' })
+          execFileSync('git', ['add', input.path], { cwd, stdio: 'ignore', timeout: 5000 })
+          // --only + pathspec：只提交当前文件，避免把此前已暂存的无关变更一并提交
+          execFileSync('git', ['commit', '--only', '-m', `file_edit: ${input.path}`, '--', input.path], {
+            cwd, stdio: 'ignore', timeout: 5000,
+          })
         } catch (gitErr) {
           if (gitErr instanceof Error && !gitErr.message.includes('not a git repository')) {
             process.stderr.write(`[FileEditTool] git 备份失败: ${gitErr.message}\n`)
@@ -112,11 +120,11 @@ export const FileEditTool = buildTool({
       // 编辑成功，清除文件读取缓存
       invalidateFileCache(filePath)
       auditLog({ action: 'file_edit', resource: filePath, result: 'allowed' })
-      if (agentName) getFileLeaseManager().release(agentName, input.path)
+      releaseLease()
       return { type: 'success', output: `文件已更新: ${filePath}` }
     } catch (err) {
       auditLog({ action: 'file_edit', resource: filePath, result: 'error', details: { error: String(err) } })
-      if (agentName) getFileLeaseManager().release(agentName, input.path)
+      releaseLease()
       return { type: 'error', message: `编辑失败: ${String(err)}` }
     }
   },

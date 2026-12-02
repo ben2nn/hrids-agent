@@ -1,8 +1,9 @@
 // Skills 注册表 —— 管理内置和用户自定义 skills
 
-import { existsSync, readdirSync, readFileSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'fs'
 import { join, dirname, resolve, relative, isAbsolute } from 'path'
 import { getConfigDir } from '../core/Config.js'
+import { isWithinRoot } from '../core/pathSafety.js'
 import type { Skill, BundledSkillDefinition, SkillFrontmatter } from './types.js'
 
 // ---- Frontmatter 解析 ----
@@ -75,14 +76,17 @@ export function clearBundledSkills(): void {
 function resolveFileIncludes(body: string, skillMdDir: string): string {
   return body.replace(/#\[\[file:([^\]]+)\]\]/g, (match, relPath: string) => {
     const absPath = resolve(skillMdDir, relPath.trim())
-    // 路径穿越防护：确保解析后的路径仍在 skillMdDir 内
+    // 路径穿越防护：字符串检查 + realpath（防止软链逃逸）
     const relFromDir = relative(skillMdDir, absPath)
-    if (relFromDir.startsWith('..') || isAbsolute(relFromDir)) {
+    if (relFromDir.startsWith('..') || isAbsolute(relFromDir) || !isWithinRoot(skillMdDir, absPath)) {
       return `[引用文件路径越界: ${relPath}]`
     }
     try {
       if (!existsSync(absPath)) {
         return `[引用文件不存在: ${relPath}]`
+      }
+      if (statSync(absPath).size > 1024 * 1024) {
+        return `[引用文件过大（>1MB）: ${relPath}]`
       }
       const content = readFileSync(absPath, 'utf-8')
       return `\`\`\`\n${content}\n\`\`\``
@@ -157,6 +161,7 @@ export function loadSkillsFromDir(
         allowedTools: parseAllowedTools(frontmatter['allowed-tools']),
         userInvocable: parseBool(frontmatter['user-invocable']),
         source,
+        dir: skillMdDir,
         async getPrompt(args: string) {
           // 每次调用时重新读取文件，保证热更新（用户修改 SKILL.md 后立即生效）
           let currentBody = body

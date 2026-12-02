@@ -18,6 +18,16 @@ import { getConfigDir, loadConfig, saveConfig } from '../core/Config.js'
 const DEFAULT_SKILLHUB_URL = 'https://skillhub.cn'
 const DEFAULT_SKILLHUB_API = 'https://api.skillhub.cn'
 
+/** 技能 slug 只允许安全字符，防止目录逃逸与命令参数注入 */
+function isSafeSkillSlug(id: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)
+}
+
+/** 生成用于临时文件名的安全片段 */
+function safeSlugForPath(slug: string): string {
+  return slug.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'skill'
+}
+
 function getUserSkillsDir(): string {
   return join(getConfigDir(), 'skills')
 }
@@ -255,6 +265,7 @@ async function downloadAndExtractSkill(
   targetDir: string,
   force: boolean,
 ): Promise<void> {
+  if (!isSafeSkillSlug(slug)) throw new Error(`非法技能 ID: ${slug}`)
   const os = await import('os')
 
   if (existsSync(targetDir) && !force) {
@@ -263,8 +274,9 @@ async function downloadAndExtractSkill(
 
   const primaryUrl = getDownloadUrl(slug)
   const fallbackUrl = getFallbackDownloadUrl(slug)
-  const tmpZip = join(os.tmpdir(), `skillhub-install-${slug}-${Date.now()}.zip`)
-  const tmpDir = join(os.tmpdir(), `skillhub-install-${slug}-${Date.now()}`)
+  const safeSlug = safeSlugForPath(slug)
+  const tmpZip = join(os.tmpdir(), `skillhub-install-${safeSlug}-${Date.now()}.zip`)
+  const tmpDir = join(os.tmpdir(), `skillhub-install-${safeSlug}-${Date.now()}`)
 
   // 尝试下载（主源 → 备用源）
   let lastErr = ''
@@ -699,8 +711,9 @@ const isWindows = process.platform === 'win32'
 
 async function checkCliInstalled(): Promise<string | null> {
   try {
-    const { execSync } = await import('child_process')
-    const out = execSync('skillhub --version 2>&1', { timeout: 5000, encoding: 'utf-8' })
+    const { execFileSync } = await import('child_process')
+    const bin = isWindows ? 'skillhub.cmd' : 'skillhub'
+    const out = execFileSync(bin, ['--version'], { timeout: 5000, encoding: 'utf-8' })
     return out.trim() || 'installed'
   } catch {
     return null
@@ -719,10 +732,13 @@ async function tryInstallViaCli(
   scope: 'user' | 'project',
   force: boolean,
 ): Promise<CliInstallResult> {
+  if (!isSafeSkillSlug(skillId)) {
+    return { used: true, success: false, error: `技能 ID 包含非法字符: ${skillId}` }
+  }
   const cliVersion = await checkCliInstalled()
   if (!cliVersion) return { used: false }
 
-  const { execSync } = await import('child_process')
+  const { execFileSync } = await import('child_process')
   const cwd = getGlobalCwd()
 
   const targetDir = scope === 'user'
@@ -739,11 +755,17 @@ async function tryInstallViaCli(
   }
 
   const cliDefaultDir = join(cwd, '.agent', 'skills', skillId)
-  const forceFlag = force ? ' --force' : ''
-  const cmd = `skillhub install ${skillId}${forceFlag}`
+  const args = ['install', skillId]
+  if (force) args.push('--force')
+  const cmd = `skillhub ${args.join(' ')}`
 
   try {
-    execSync(cmd, { cwd, timeout: 60000, encoding: 'utf-8', env: { ...process.env } })
+    execFileSync(isWindows ? 'skillhub.cmd' : 'skillhub', args, {
+      cwd,
+      timeout: 60000,
+      encoding: 'utf-8',
+      env: { ...process.env },
+    })
 
     // user 级别：将 CLI 安装的文件从 .agent/skills/ 移动到 ~/.hrids/skills/
     if (scope === 'user' && existsSync(cliDefaultDir)) {
@@ -1091,6 +1113,9 @@ export const SkillHubUninstallTool: ToolDef<typeof uninstallSchema> = {
   },
 
   async execute(input) {
+    if (!isSafeSkillSlug(input.skill_id)) {
+      return { type: 'error' as const, message: `技能 ID 包含非法字符: ${input.skill_id}` }
+    }
     const skillsDir = input.scope === 'user' ? getUserSkillsDir() : getProjectSkillsDir()
     const targetDir = join(skillsDir, input.skill_id)
 
@@ -1199,6 +1224,11 @@ export const SkillHubUpgradeTool: ToolDef<typeof upgradeSchema> = {
 
     for (const slug of targets) {
       checked++
+      if (!isSafeSkillSlug(slug)) {
+        details.push(`[${slug}] 跳过：技能 ID 包含非法字符`)
+        skipped++
+        continue
+      }
       const targetDir = join(skillsDir, slug)
 
       if (!existsSync(targetDir)) {
@@ -1303,23 +1333,24 @@ export const SkillHubUpgradeTool: ToolDef<typeof upgradeSchema> = {
         const zipBuffer = Buffer.from(await zipRes.arrayBuffer())
 
         // 使用 Node.js 内置 zlib 解压（通过 child_process 调用系统工具）
-        const { execSync } = await import('child_process')
+        const { execFileSync } = await import('child_process')
         const os = await import('os')
-        const tmpDir = join(os.tmpdir(), `skillhub-upgrade-${slug}-${Date.now()}`)
+        const safeSlug = safeSlugForPath(slug)
+        const tmpDir = join(os.tmpdir(), `skillhub-upgrade-${safeSlug}-${Date.now()}`)
         const tmpZip = `${tmpDir}.zip`
 
         try {
           writeFileSync(tmpZip, zipBuffer)
           mkdirSync(tmpDir, { recursive: true })
 
-          // 跨平台解压
+          // 跨平台解压（参数数组化，避免 shell 拼接）
           if (process.platform === 'win32') {
-            execSync(
-              `powershell -NoProfile -NonInteractive -Command "Expand-Archive -Path '${tmpZip}' -DestinationPath '${tmpDir}' -Force"`,
-              { timeout: 30000 },
-            )
+            execFileSync('powershell', [
+              '-NoProfile', '-NonInteractive', '-Command',
+              `Expand-Archive -LiteralPath '${tmpZip}' -DestinationPath '${tmpDir}' -Force`,
+            ], { timeout: 30000 })
           } else {
-            execSync(`unzip -o "${tmpZip}" -d "${tmpDir}"`, { timeout: 30000 })
+            execFileSync('unzip', ['-o', tmpZip, '-d', tmpDir], { timeout: 30000 })
           }
 
           // 替换技能目录

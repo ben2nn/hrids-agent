@@ -59,7 +59,7 @@ export const TeamDeleteTool: ToolDef<typeof teamDeleteSchema> = {
   },
 }
 
-// ── agent_spawn ──────────────────────────────────────────────
+// ── team_spawn ───────────────────────────────────────────────
 const agentSpawnSchema = z.object({
   team: z.string().describe('所属团队名称'),
   name: z.string().describe('智能体名称（用于消息寻址）'),
@@ -73,8 +73,8 @@ const agentSpawnSchema = z.object({
 })
 
 export const AgentSpawnTool: ToolDef<typeof agentSpawnSchema> = {
-  name: 'agent_spawn',
-  description: '向团队派生一个子智能体。可后台运行（并行）或等待完成（串行）',
+  name: 'team_spawn',
+  description: '向团队派生一个子智能体。可后台运行（并行）或等待完成（串行）。需先调用 team_create 创建团队',
   inputSchema: agentSpawnSchema,
   readonly: false,
   capabilities: { parallelSafe: false },

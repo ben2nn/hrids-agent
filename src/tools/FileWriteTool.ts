@@ -1,11 +1,11 @@
 import { writeFileSync, mkdirSync } from 'fs'
-import { dirname, resolve } from 'path'
+import { dirname } from 'path'
 import { z } from 'zod'
 import { buildTool } from '../core/Tool.js'
 import { auditLog } from '../core/audit.js'
-import { checkWritePath } from '../core/pathSafety.js'
+import { resolveSafeToolPath } from '../core/pathSafety.js'
 import { getGlobalCwd } from '../core/cwd.js'
-import { getCurrentAgentName } from '../core/coordinator/agentContext.js'
+import { getCurrentAgentId } from '../core/coordinator/agentContext.js'
 import { getFileLeaseManager } from '../core/FileLeaseManager.js'
 import { invalidateFileCache } from './FileReadTool.js'
 
@@ -38,9 +38,12 @@ export const FileWriteTool = buildTool({
 
   async execute(input) {
     const cwd = getGlobalCwd()
+    const agentName = getCurrentAgentId()
+    const releaseLease = () => {
+      if (agentName) getFileLeaseManager().release(agentName, input.path)
+    }
 
     // 文件租约检查（仅子智能体需要，主智能体跳过）
-    const agentName = getCurrentAgentName()
     if (agentName) {
       const lease = getFileLeaseManager()
       const result = lease.acquire(agentName, input.path, '写入文件')
@@ -52,14 +55,15 @@ export const FileWriteTool = buildTool({
       }
     }
 
-    // 路径安全检查
-    const safety = checkWritePath(input.path, cwd)
+    // 路径安全检查（realpath + 工作目录边界）
+    const safety = resolveSafeToolPath(input.path, cwd, { write: true })
     if (!safety.safe) {
+      releaseLease()
       auditLog({ action: 'file_write', resource: input.path, result: 'error', details: { error: safety.reason } })
       return { type: 'error', message: safety.reason }
     }
 
-    const filePath = resolve(cwd, input.path)
+    const filePath = safety.path
 
     try {
       mkdirSync(dirname(filePath), { recursive: true })
@@ -67,11 +71,11 @@ export const FileWriteTool = buildTool({
       // 写入成功，清除文件读取缓存
       invalidateFileCache(filePath)
       auditLog({ action: 'file_write', resource: filePath, result: 'allowed' })
-      if (agentName) getFileLeaseManager().release(agentName, input.path)
+      releaseLease()
       return { type: 'success', output: `文件已写入: ${filePath}` }
     } catch (err) {
       auditLog({ action: 'file_write', resource: filePath, result: 'error', details: { error: String(err) } })
-      if (agentName) getFileLeaseManager().release(agentName, input.path)
+      releaseLease()
       return { type: 'error', message: `写入失败: ${String(err)}` }
     }
   },

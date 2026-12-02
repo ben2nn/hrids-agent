@@ -97,3 +97,39 @@ function extractRetryAfter(msg: string): number | undefined {
   if (match) return parseInt(match[1], 10) * 1000
   return undefined
 }
+
+/**
+ * 将 Provider 错误响应压缩为可安全写入日志/界面的文本。
+ * 只保留状态码与错误 code/type，不返回原始 body（可能包含 prompt 片段）。
+ */
+export function sanitizeProviderError(status: number, body: string): string {
+  const codeType = extractErrorCodeType(body)
+  return codeType ? `HTTP ${status} (${codeType})` : `HTTP ${status}`
+}
+
+/** 从错误日志中提取安全的错误摘要 */
+export function sanitizeErrorForLog(err: unknown): string {
+  if (err instanceof LlmError) return err.code
+  if (err instanceof Error) {
+    const status = (err as { status?: unknown }).status
+    const name = (err as { name?: unknown }).name
+    return typeof status === 'number'
+      ? `${typeof name === 'string' ? name : 'Error'} HTTP ${status}`
+      : (typeof name === 'string' ? name : 'Error')
+  }
+  return 'UnknownError'
+}
+
+function extractErrorCodeType(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    const error = (parsed.error ?? parsed) as Record<string, unknown>
+    const parts = [error.code, error.type]
+      .filter((v): v is string => typeof v === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(v))
+    return parts.length > 0 ? parts.join(' / ') : null
+  } catch {
+    // 非 JSON 响应不返回任何原文
+    const match = body.match(/"?(?:code|type)"?\s*[:=]\s*"?([a-zA-Z0-9_.-]{1,64})"?/)
+    return match?.[1] ?? null
+  }
+}

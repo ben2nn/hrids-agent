@@ -1,8 +1,9 @@
-import { readdirSync, readFileSync, statSync, existsSync } from 'fs'
-import { join, relative, resolve } from 'path'
+import { readdirSync, readFileSync, statSync, lstatSync, existsSync } from 'fs'
+import { join, relative } from 'path'
 import { z } from 'zod'
 import { buildTool } from '../core/Tool.js'
 import { getGlobalCwd } from '../core/cwd.js'
+import { resolveSafeToolPath } from '../core/pathSafety.js'
 
 const inputSchema = z.object({
   pattern: z.string().describe('正则表达式搜索模式'),
@@ -42,10 +43,12 @@ function searchFiles(
 
     let stat
     try {
-      stat = statSync(fullPath)
+      // 不跟随软链，避免逃逸工作目录
+      stat = lstatSync(fullPath)
     } catch {
       continue
     }
+    if (stat.isSymbolicLink()) continue
 
     if (stat.isDirectory()) {
       if (!SKIP_DIRS.has(entry)) {
@@ -85,6 +88,14 @@ function searchFiles(
   }
 }
 
+/** 保守拦截常见灾难性回溯模式（嵌套量词/相邻量词） */
+function looksLikeReDoS(pattern: string): boolean {
+  if (/\([^)]*[+*][^)]*\)[+*{?]/.test(pattern)) return true
+  if (/(\.\*|\.\+)[+*{]/.test(pattern)) return true
+  if (/[+*]\s*[+*]/.test(pattern)) return true
+  return false
+}
+
 export const GrepTool = buildTool({
   name: 'grep',
   description: `在文件中搜索文本模式，返回匹配行及行号。
@@ -106,10 +117,19 @@ export const GrepTool = buildTool({
   },
 
   async execute(input) {
-    const searchRoot = input.path ? resolve(getGlobalCwd(), input.path) : getGlobalCwd()
+    const cwd = getGlobalCwd()
+    const rootSafety = resolveSafeToolPath(input.path ?? '.', cwd)
+    if (!rootSafety.safe) {
+      return { type: 'error', message: rootSafety.reason }
+    }
+    const searchRoot = rootSafety.path
 
     if (!existsSync(searchRoot)) {
       return { type: 'error', message: `路径不存在: ${searchRoot}` }
+    }
+
+    if (input.pattern.length > 500 || looksLikeReDoS(input.pattern)) {
+      return { type: 'error', message: '正则表达式过于复杂或存在回溯风险，请简化后重试' }
     }
 
     let regex: RegExp
@@ -119,7 +139,7 @@ export const GrepTool = buildTool({
       return { type: 'error', message: `无效的正则表达式: ${input.pattern}` }
     }
 
-    const maxResults = input.maxResults ?? 100
+    const maxResults = Math.min(Math.max(input.maxResults ?? 100, 1), 500)
     const results: string[] = []
 
     const stat = statSync(searchRoot)

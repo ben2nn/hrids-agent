@@ -10,6 +10,7 @@ import type { QueryEngine } from './QueryEngine.js'
 import { projectForDisplay } from './projections.js'
 import { createMemoryWrittenEvent } from './KernelEvent.js'
 import type { LLMProvider } from './providers/types.js'
+import { ensureSkillUsage } from '../skills/usage.js'
 
 const log = logger.child({ component: 'post-run-hooks' })
 
@@ -146,6 +147,8 @@ ${condensed}`
     }
 
     if (!parsed.name || !parsed.prompt) return
+    // 防止 LLM 生成的 name 通过 ../ 逃逸 skills 目录
+    if (!/^[a-zA-Z0-9_-]+$/.test(parsed.name)) return
 
     log.info('Skill 总结：LLM 提炼完成', { skillName: parsed.name, caller: 'skill-distill' })
 
@@ -163,10 +166,16 @@ ${condensed}`
     const content = frontmatter + '\n\n' + parsed.prompt.trim() + '\n'
 
     mkdirSync(skillDir, { recursive: true })
-    // 原子写入：先写 .tmp 再 rename，防止并发会话同时提炼同名 skill 时文件损坏
-    const tmpPath = skillMdPath + '.tmp'
+    // 原子写入：唯一临时文件名，避免并发会话提炼同名 skill 时互相覆盖
+    const tmpPath = `${skillMdPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
     writeFileSync(tmpPath, content, 'utf-8')
     renameSync(tmpPath, skillMdPath)
+
+    // 仅首次沉淀标记为 agent 创建；覆盖用户手写/复制的同名 skill 时保留 user 归属
+    ensureSkillUsage(skillDir, {
+      name: parsed.name,
+      createdBy: isUpdate ? undefined : 'agent',
+    })
 
     log.info(`自动沉淀 skill: ${parsed.name}（${isUpdate ? '更新' : '新建'}）`, { path: skillMdPath })
   } catch {

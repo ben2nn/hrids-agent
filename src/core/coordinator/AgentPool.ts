@@ -1,15 +1,16 @@
 // 智能体池 —— 管理并发运行的多个子智能体
-import { QueryEngine } from '../QueryEngine.js'
-import { ToolRegistry } from '../ToolRegistry.js'
-import { PermissionManager } from '../PermissionManager.js'
+import type { QueryEngine } from '../QueryEngine.js'
 import { MessageBus } from './MessageBus.js'
-import { runWithAgentName } from './agentContext.js'
-import { runWithSession } from '../sessionContext.js'
-import { runWithCwd, getGlobalCwd } from '../cwd.js'
+import { getGlobalCwd } from '../cwd.js'
+import { getAgentScope, type AgentRole } from '../../runtime/scope.js'
 import type { LLMProvider } from '../providers/index.js'
 import type { ToolDef } from '../Tool.js'
 import type { AgentProfile } from '../Config.js'
 import { loadConfig } from '../Config.js'
+import { getFileLeaseManager } from '../FileLeaseManager.js'
+import { validateOutputSchema } from '../../runtime/agents/output-schema.js'
+import { AgentRuntime } from '../../runtime/agents/agent-runtime.js'
+import { createAgentProvider } from '../providers/agent-provider.js'
 
 // 默认排除的子智能体工具（可被配置覆盖）
 const DEFAULT_SUB_AGENT_EXCLUDED_TOOLS = new Set(['todo_write', 'todo_update', 'todo_append', 'todo_reset'])
@@ -18,7 +19,7 @@ const DEFAULT_SUB_AGENT_EXCLUDED_TOOLS = new Set(['todo_write', 'todo_update', '
 const SUB_AGENT_DENY_LIST = new Set([
   'ask_user', 'decision',
   'agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list',
-  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list',
+  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list', 'team_spawn',
   'receive_message', 'send_message',
   'schedule_cron',
 ])
@@ -39,13 +40,21 @@ function filterToolsForAgent(
   baseTools: ToolDef[],
   allowedTools?: string[],
   deniedTools?: Set<string>,
+  opts: { allowAgentTools?: boolean } = {},
 ): ToolDef[] {
+  const deny = new Set(SUB_AGENT_DENY_LIST)
+  if (opts.allowAgentTools) {
+    for (const name of ['agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list']) {
+      deny.delete(name)
+    }
+  }
+
   // 显式传入 allowedTools 时以它为准，但仍过滤子智能体黑名单
   if (allowedTools) {
-    return baseTools.filter(t => allowedTools.includes(t.name) && !SUB_AGENT_DENY_LIST.has(t.name))
+    return baseTools.filter(t => allowedTools.includes(t.name) && !deny.has(t.name))
   }
   const denied = deniedTools ?? getDeniedTools()
-  const merged = new Set([...denied, ...SUB_AGENT_DENY_LIST])
+  const merged = new Set([...denied, ...deny])
   return baseTools.filter(t => !merged.has(t.name))
 }
 
@@ -97,6 +106,38 @@ export interface AgentTask {
   startedAt?: number
   completedAt?: number
   engine?: QueryEngine
+  /** 隔离运行单元（含独立 Inbox/Registry/Scope） */
+  runtime?: AgentRuntime
+  role: AgentRole
+  depth: number
+  /** 输出契约（JSON Schema 子集）；未设置则不校验 */
+  outputSchema?: unknown
+  /** 校验结果；未设置 outputSchema 时为 undefined */
+  schemaValid?: boolean
+  schemaErrors?: string[]
+  /** 后台任务完成时是否需要通知父会话 Inbox */
+  notifyParent?: boolean
+}
+
+type AgentTaskNotifier = (parentSessionId: string, task: AgentTask) => void
+
+const taskNotifiers = new Set<AgentTaskNotifier>()
+
+/** 注册父会话完成通知器；返回取消函数 */
+export function registerAgentTaskNotifier(notifier: AgentTaskNotifier): () => void {
+  taskNotifiers.add(notifier)
+  return () => { taskNotifiers.delete(notifier) }
+}
+
+function notifyTaskCompletion(parentSessionId: string | undefined, task: AgentTask): void {
+  if (!parentSessionId || !task.notifyParent) return
+  for (const notifier of taskNotifiers) {
+    try {
+      notifier(parentSessionId, task)
+    } catch {
+      // 通知失败不影响任务结果
+    }
+  }
 }
 
 export class AgentPool {
@@ -107,6 +148,8 @@ export class AgentPool {
   private provider: LLMProvider
   private baseTools: ToolDef[]
   private semaphore: Semaphore
+  // 已取消但尚未获得并发槽位的任务：runTask 获得槽位后检查并跳过执行
+  private cancelledTaskIds = new Set<string>()
 
   constructor(
     provider: LLMProvider,
@@ -128,14 +171,38 @@ export class AgentPool {
     allowedTools?: string[],
     parentSessionId?: string,
     profile?: AgentProfile,
+    opts: { role?: AgentRole; depth?: number; outputSchema?: unknown; notifyParent?: boolean } = {},
   ): string {
     const id = `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 
+    const config = loadConfig()
+    const maxSpawnDepth = config.multiAgent?.maxSpawnDepth ?? 2
+    const allowRecursive = config.multiAgent?.allowRecursiveAgent === true
+    const parentDepth = getAgentScope()?.depth ?? 0
+    const depth = opts.depth ?? parentDepth + 1
+    const requestedRole: AgentRole = opts.role
+      ?? profile?.role
+      ?? (profile?.metadata?.role === 'orchestrator' ? 'orchestrator' : 'leaf')
+    const allowAgentTools = requestedRole === 'orchestrator'
+      && allowRecursive
+      && depth < maxSpawnDepth
+    const role: AgentRole = allowAgentTools ? 'orchestrator' : 'leaf'
+
     // 工具权限：显式传入 allowedTools > profile.allowedTools > 配置 denyList
     const effectiveAllowed = allowedTools ?? profile?.allowedTools
-    const tools = filterToolsForAgent(this.baseTools, effectiveAllowed)
+    const tools = filterToolsForAgent(this.baseTools, effectiveAllowed, undefined, { allowAgentTools })
 
-    const task: AgentTask = { id, name, description, prompt, status: 'pending' }
+    const task: AgentTask = {
+      id,
+      name,
+      description,
+      prompt,
+      status: 'pending',
+      role,
+      depth,
+      ...(opts.outputSchema !== undefined ? { outputSchema: opts.outputSchema } : {}),
+      ...(opts.notifyParent === true ? { notifyParent: true } : {}),
+    }
     this.tasks.set(id, task)
     this.bus.register(name)
 
@@ -197,13 +264,42 @@ export class AgentPool {
 
   abort(id: string) {
     const task = this.tasks.get(id)
-    if (task?.engine) {
+    if (!task) return
+    if (task.engine) {
+      task.runtime?.abort()
       task.engine.abort()
       task.status = 'failed'
       task.error = '已中止'
       task.completedAt = Date.now()
       this._notifyWaiters(task)
+      return
     }
+    // 排队中（尚未获得并发槽位、engine 未创建）：标记取消，
+    // runTask 获得槽位后检查并跳过执行，避免"取消的任务后续仍执行并产生文件副作用"
+    if (task.status === 'pending') {
+      this.cancelledTaskIds.add(task.id)
+      task.status = 'failed'
+      task.error = '已取消（排队中）'
+      task.completedAt = Date.now()
+      this.bus.unregister(task.name)
+      this._notifyWaiters(task)
+    }
+  }
+
+  /** 父 Agent 纠偏子 Agent：中断当前请求并在下一 Step 注入 */
+  steerTask(id: string, content: string): boolean {
+    const task = this.tasks.get(id)
+    if (!task?.runtime) return false
+    task.runtime.steer(content)
+    return true
+  }
+
+  /** 父 Agent 注入上下文：不打断子 Agent 当前回合 */
+  injectTask(id: string, content: string): boolean {
+    const task = this.tasks.get(id)
+    if (!task?.runtime) return false
+    task.runtime.inject(content)
+    return true
   }
 
   private _notifyWaiters(task: AgentTask) {
@@ -228,6 +324,15 @@ export class AgentPool {
       task.error = `获取并发槽位失败: ${String(err)}`
       task.completedAt = Date.now()
       this._notifyWaiters(task)
+      notifyTaskCompletion(parentSessionId, task)
+      return
+    }
+
+    // 排队期间被 agent_cancel 取消：释放槽位，不执行（取消时的状态/通知已由 abort() 处理）
+    if (this.cancelledTaskIds.has(task.id)) {
+      this.cancelledTaskIds.delete(task.id)
+      if (acquired) this.semaphore.release()
+      getFileLeaseManager().releaseAll(task.id)
       return
     }
 
@@ -252,54 +357,48 @@ export class AgentPool {
       }
     } catch { /* 记忆系统不可用时静默跳过 */ }
 
-    const permissions = new PermissionManager('craft', async () => true)
     const maxTurns = profile?.maxTurns ?? loadConfig().multiAgent?.defaultMaxTurns ?? 30
-    const subRegistry = new ToolRegistry().registerAll(tools)
-    const engine = new QueryEngine({
-      provider: this.provider,
+    const agentProvider = createAgentProvider(profile, this.provider, loadConfig())
+    const runtime = AgentRuntime.create({
+      provider: agentProvider,
+      tools,
       systemPrompt: finalSystemPrompt,
-      registry: subRegistry,
-      permissions,
       maxTurns,
-      subagent: true,
+      agentId: task.id,
+      name: task.name,
+      role: task.role,
+      depth: task.depth,
+      parentSessionId,
     })
-    task.engine = engine
+    task.engine = runtime.engine
+    task.runtime = runtime
 
-    // 为子智能体生成独立的 sessionId，避免 todo 等工具污染父会话状态
-    // 使用 "ephemeral-" 前缀标记为临时会话，便于后续清理策略识别
-    const subSessionId = `ephemeral-${task.id}`
-
-    let result = ''
     try {
-      // 获取父会话的 cwd，子智能体继承但在独立上下文中运行，避免 cd 命令污染父会话
-      const parentCwd = getGlobalCwd()
-      // runWithCwd：子智能体的 cd 命令只影响自己的上下文，不影响父会话
-      // runWithAgentName：注入智能体名称，供 send_message 工具读取
-      // runWithSession：独立 sessionId，避免 todo 等工具污染父会话状态
-      await runWithCwd(parentCwd, () =>
-        runWithAgentName(task.name, () =>
-          runWithSession(subSessionId, async () => {
-            for await (const ev of engine.run(task.prompt)) {
-              if (ev.type === 'text_delta') result += ev.delta
-              else if (ev.type === 'error') {
-                task.status = 'failed'
-                task.error = ev.message
-                task.completedAt = Date.now()
-                this.bus.unregister(task.name)
-                this._notifyWaiters(task)
-                return
-              }
-            }
-          })
-        )
-      )
-      task.result = result
+      // 子智能体继承父会话 cwd，但在隔离作用域与独立 session 中运行
+      const runResult = await runtime.run(task.prompt, getGlobalCwd())
+      if (runResult.error !== undefined) {
+        task.status = 'failed'
+        task.error = runResult.error
+        task.completedAt = Date.now()
+        this.bus.unregister(task.name)
+        this._notifyWaiters(task)
+        return
+      }
+      task.result = runResult.text
+      if (task.outputSchema !== undefined) {
+        const validation = validateOutputSchema(task.outputSchema, runResult.text)
+        task.schemaValid = validation.valid
+        task.schemaErrors = validation.errors
+      }
       task.status = 'completed'
     } catch (err) {
       task.status = 'failed'
       task.error = String(err)
     } finally {
       task.completedAt = Date.now()
+      // 文件租约按 RuntimeScope.agentId（task.id）归属，任务结束统一释放
+      getFileLeaseManager().releaseAll(task.id)
+      notifyTaskCompletion(parentSessionId, task)
       this.bus.unregister(task.name)
       if (acquired) this.semaphore.release()
       this._notifyWaiters(task)

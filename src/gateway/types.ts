@@ -31,7 +31,11 @@ export interface CreateSessionResponse {
 
 // 客户端 → 服务端（通过 WebSocket 发送）
 export type ClientMessage =
-  | { type: 'message'; content: string }
+  | { type: 'message'; content: string; attachments?: Array<{ name: string; data: string; mediaType: string }> }
+  | { type: 'resume'; content?: string }
+  | { type: 'steer'; content: string; attachments?: Array<{ name: string; data: string; mediaType: string }> }
+  | { type: 'queue' }
+  | { type: 'status' }
   | { type: 'abort' }
   | { type: 'user_reply'; answer: string }
   | { type: 'set_cwd'; cwd: string }
@@ -63,3 +67,11 @@ export type ServerMessage =
   | { type: 'error'; message: string }
   // 权限模式切换确认
   | { type: 'permission_mode_changed'; mode: 'ask' | 'craft' | 'plan' }
+  // Inbox 队列 / 插话
+  | { type: 'queued'; position: number }
+  | { type: 'steer_queued'; content: string }
+  | { type: 'queue_status'; nextTurn: number; nextStep: number; inject: number; notify?: number }
+  | { type: 'session_status'; status: SessionInfo['status']; busy: boolean; queue: { nextTurn: number; nextStep: number; inject: number; notify?: number } }
+  | { type: 'queue_cleared' }
+  // 后台子智能体完成通知
+  | { type: 'agent_notification'; taskId: string; content: string }

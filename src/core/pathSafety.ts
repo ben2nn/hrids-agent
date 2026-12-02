@@ -1,20 +1,35 @@
 // 路径安全检查工具函数
 // 防止路径穿越、Shell 展开注入、危险删除等攻击
 
+import { existsSync, realpathSync } from 'fs'
 import { homedir } from 'os'
-import { dirname, isAbsolute, resolve } from 'path'
+import { basename, dirname, isAbsolute, relative, resolve } from 'path'
 
 export type PathSafetyResult =
   | { safe: true }
   | { safe: false; reason: string }
 
+export type SafeToolPathResult =
+  | { safe: true; path: string }
+  | { safe: false; reason: string }
+
+/** 敏感目录/文件名：即使位于工作目录内也不允许文件工具访问 */
+const SENSITIVE_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg', '.kube', '.docker'])
+const SENSITIVE_FILES = new Set([
+  '.env', '.npmrc', '.netrc', '.git-credentials',
+  'id_rsa', 'id_ed25519', 'credentials', 'credentials.json',
+])
+const SAFE_ENV_TEMPLATES = new Set(['.env.example', '.env.sample', '.env.template'])
+
 /**
- * 对写/编辑操作的目标路径做安全检查。
- * 按优先级依次检查，遇到第一个问题立即返回。
+ * 将工具输入路径解析为真实绝对路径，并校验其位于 cwd 内、不是敏感凭据文件。
+ * 使用 realpath 防止通过软链逃逸工作目录。
  */
-export function checkWritePath(inputPath: string, cwd: string): PathSafetyResult {
-  // 1. Shell 展开语法拦截（TOCTOU 攻击）
-  //    验证时路径是字面量，执行时 shell 会展开为不同路径
+export function resolveSafeToolPath(
+  inputPath: string,
+  cwd: string,
+  opts: { write?: boolean } = {},
+): SafeToolPathResult {
   if (inputPath.includes('$') || inputPath.includes('%')) {
     return {
       safe: false,
@@ -22,8 +37,6 @@ export function checkWritePath(inputPath: string, cwd: string): PathSafetyResult
     }
   }
 
-  // 2. Tilde 变体拦截（~user、~+、~- 等未展开变体）
-  //    expandTilde 只处理 ~ 和 ~/，其他变体会被 shell 展开为意外路径
   if (inputPath.startsWith('~') && inputPath !== '~' && !inputPath.startsWith('~/') && !inputPath.startsWith('~\\')) {
     return {
       safe: false,
@@ -31,35 +44,85 @@ export function checkWritePath(inputPath: string, cwd: string): PathSafetyResult
     }
   }
 
-  // 3. 展开 ~ 为 home 目录
   const expandedPath = inputPath.startsWith('~/') || inputPath.startsWith('~\\')
     ? homedir() + inputPath.slice(1)
     : inputPath === '~'
       ? homedir()
       : inputPath
 
-  // 4. 解析为绝对路径
-  const absPath = isAbsolute(expandedPath) ? expandedPath : resolve(cwd, expandedPath)
+  const absPath = isAbsolute(expandedPath) ? resolve(expandedPath) : resolve(cwd, expandedPath)
+  const realCwd = realpathForNonexistent(cwd)
+  const realTarget = realpathForNonexistent(absPath)
 
-  // 5. 禁止写入用户主目录根层级（~/xxx.md 这类）
-  const home = homedir()
-  if (dirname(absPath) === home) {
-    return {
-      safe: false,
-      reason: `不允许直接写入用户主目录根层级 (${home})，请使用相对路径或写入子目录`,
+  if (opts.write) {
+    const home = homedir()
+    if (dirname(realTarget) === home) {
+      return {
+        safe: false,
+        reason: `不允许直接写入用户主目录根层级 (${home})，请使用相对路径或写入子目录`,
+      }
     }
   }
 
-  // 6. 禁止写入 .git 目录（防止篡改版本控制元数据）
-  const normalizedAbs = absPath.replace(/\\/g, '/')
-  if (normalizedAbs.includes('/.git/') || normalizedAbs.endsWith('/.git')) {
+  if (!isWithinRoot(realCwd, realTarget)) {
     return {
       safe: false,
-      reason: '不允许写入 .git 目录，这可能破坏版本控制元数据',
+      reason: `路径超出允许的工作目录 (${realCwd})：${realTarget}`,
     }
   }
 
-  return { safe: true }
+  if (isSensitivePath(realTarget)) {
+    return {
+      safe: false,
+      reason: `不允许访问敏感凭据文件：${realTarget}`,
+    }
+  }
+
+  return { safe: true, path: realTarget }
+}
+
+/** 判断 target 是否位于 root 内（包含 root 本身） */
+export function isWithinRoot(root: string, target: string): boolean {
+  const rel = relative(realpathForNonexistent(root), realpathForNonexistent(target))
+  if (rel === '') return true
+  const first = rel.split(/[\\/]/)[0]
+  return first !== '..' && !isAbsolute(rel)
+}
+
+function realpathForNonexistent(path: string): string {
+  let current = resolve(path)
+  const suffix: string[] = []
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) break
+    suffix.unshift(basename(current))
+    current = parent
+  }
+  try {
+    current = realpathSync(current)
+  } catch {
+    // 保留原路径
+  }
+  return resolve(current, ...suffix)
+}
+
+function isSensitivePath(absPath: string): boolean {
+  const segments = absPath.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (segments.some(s => SENSITIVE_DIRS.has(s))) return true
+  const file = basename(absPath).toLowerCase()
+  if (SAFE_ENV_TEMPLATES.has(file)) return false
+  if (SENSITIVE_FILES.has(file)) return true
+  if (file.startsWith('.env.')) return true
+  return false
+}
+
+/**
+ * 对写/编辑操作的目标路径做安全检查。
+ * 兼容旧调用方：只返回 safe/reason；需要真实路径请用 resolveSafeToolPath。
+ */
+export function checkWritePath(inputPath: string, cwd: string): PathSafetyResult {
+  const result = resolveSafeToolPath(inputPath, cwd, { write: true })
+  return result.safe ? { safe: true } : { safe: false, reason: result.reason }
 }
 
 /**

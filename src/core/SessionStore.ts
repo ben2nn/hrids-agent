@@ -4,6 +4,7 @@ import { randomBytes } from 'crypto'
 import { join } from 'path'
 import type { ChatMessage } from './ConversationStore.js'
 import type { KernelEvent } from './KernelEvent.js'
+import { SessionLog } from '../runtime/events/session-log.js'
 import { getConfigDir } from './Config.js'
 
 /** 压缩归档段元数据 */
@@ -78,7 +79,7 @@ function parseJsonl<T>(content: string): T[] {
  * 从 events.jsonl 加载，返回 null 表示文件不存在。
  */
 export function loadSessionEvents(sessionId: string): KernelEvent[] | null {
-  const sessionDir = join(SESSIONS_DIR, sessionId)
+  const sessionDir = sessionDirOf(sessionId)
   const eventsPath = join(sessionDir, 'events.jsonl')
 
   if (existsSync(eventsPath)) {
@@ -101,9 +102,21 @@ export function loadSessionEvents(sessionId: string): KernelEvent[] | null {
  * 从 messages.jsonl 加载，返回 null 表示文件不存在。
  */
 export function loadSessionMessages(sessionId: string): ChatMessage[] | null {
-  const sessionDir = join(SESSIONS_DIR, sessionId)
-  const messagesPath = join(sessionDir, 'messages.jsonl')
+  const sessionDir = sessionDirOf(sessionId)
 
+  // 优先从事实源 session.jsonl 派生；messages.jsonl 仅作兼容缓存
+  const sessionPath = join(sessionDir, 'session.jsonl')
+  if (existsSync(sessionPath)) {
+    try {
+      const log = new SessionLog()
+      log.load(sessionDir)
+      return log.deriveMessages()
+    } catch {
+      // 回退到 messages.jsonl
+    }
+  }
+
+  const messagesPath = join(sessionDir, 'messages.jsonl')
   if (existsSync(messagesPath)) {
     try {
       const content = readFileSync(messagesPath, 'utf-8')
@@ -125,7 +138,7 @@ export function saveSessionMeta(
   sessionId: string,
   opts: { model?: string; workDir?: string; agent?: string; messageCount?: number; title?: string; lastUserMessage?: string },
 ): void {
-  const sessionDir = join(SESSIONS_DIR, sessionId)
+  const sessionDir = sessionDirOf(sessionId)
   ensureDir(sessionDir)
 
   const existing = loadSessionMeta(sessionId)
@@ -151,7 +164,7 @@ export function saveSessionMeta(
 }
 
 export function loadSessionMeta(sessionId: string): SessionMeta | null {
-  const metaPath = join(SESSIONS_DIR, sessionId, 'meta.json')
+  const metaPath = join(sessionDirOf(sessionId), 'meta.json')
   if (!existsSync(metaPath)) return null
   try {
     return JSON.parse(readFileSync(metaPath, 'utf-8')) as SessionMeta
@@ -172,9 +185,20 @@ export function listSessions(): SessionMeta[] {
   return dirs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
+export function isValidSessionId(sessionId: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(sessionId)
+}
+
+function sessionDirOf(sessionId: string): string {
+  if (!isValidSessionId(sessionId)) {
+    throw new Error(`非法会话 ID: ${sessionId}`)
+  }
+  return join(SESSIONS_DIR, sessionId)
+}
+
 export function generateSessionId(): string {
-  // 使用 crypto 避免 Math.random 碰撞
-  return `${Date.now()}-${randomBytes(4).toString('hex')}`
+  // 使用 crypto 避免 Math.random 碰撞；16 字节随机值防止会话 ID 被猜测
+  return `${Date.now()}-${randomBytes(16).toString('hex')}`
 }
 
 /** 获取最近一次会话的 ID，没有历史会话时返回 null */
@@ -189,7 +213,7 @@ export function getLastSessionId(): string | null {
  * 同时保存归档元数据到 archives.json
  */
 export function archiveSession(sessionId: string, summary: string): string {
-  const sessionDir = join(SESSIONS_DIR, sessionId)
+  const sessionDir = sessionDirOf(sessionId)
   const eventsPath = join(sessionDir, 'events.jsonl')
 
   if (!existsSync(eventsPath)) {
@@ -244,7 +268,7 @@ export function archiveSession(sessionId: string, summary: string): string {
  * 读取会话的所有归档段元数据
  */
 export function listArchives(sessionId: string): CompactArchive[] {
-  const archivesPath = join(SESSIONS_DIR, sessionId, 'archives.json')
+  const archivesPath = join(sessionDirOf(sessionId), 'archives.json')
   if (!existsSync(archivesPath)) return []
   
   try {
@@ -262,7 +286,7 @@ export function loadArchive(sessionId: string, filename: string): KernelEvent[] 
   if (filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
     return null
   }
-  const archivePath = join(SESSIONS_DIR, sessionId, filename)
+  const archivePath = join(sessionDirOf(sessionId), filename)
   if (!existsSync(archivePath)) return null
 
   try {
@@ -329,7 +353,7 @@ export function deleteSessionFromDisk(sessionId: string, inMemoryCwd?: string): 
   const workDir = inMemoryCwd ?? meta?.workDir
 
   // 删除会话历史目录
-  const sessionDir = join(SESSIONS_DIR, sessionId)
+  const sessionDir = sessionDirOf(sessionId)
   if (existsSync(sessionDir)) {
     rmSync(sessionDir, { recursive: true, force: true })
   }

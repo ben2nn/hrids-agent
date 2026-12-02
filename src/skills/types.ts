@@ -11,6 +11,8 @@ export interface Skill {
   allowedTools?: string[]
   userInvocable: boolean
   source: SkillSource
+  /** skill 所在目录（文件系统来源）；内置 skill 无目录 */
+  dir?: string
   // 获取注入到对话的 prompt 内容
   getPrompt(args: string): Promise<string>
 }

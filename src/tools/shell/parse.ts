@@ -435,11 +435,22 @@ function splitChainForAllowlist(cmd: string): string[] {
   return segs
 }
 
+/** 检测会导致写操作/代码执行的 shell 语法（用于只读判定） */
+export function hasReadOnlyUnsafeSyntax(cmd: string): boolean {
+  // 重定向、反引号、命令替换都可能产生写操作或执行任意命令
+  if (/[<>`]/.test(cmd) || cmd.includes('$(')) return true
+  // 单个 & 表示后台执行；&& 是链式操作符，后续会逐段检查
+  if (/(^|[^&])&([^&]|$)/.test(cmd)) return true
+  return false
+}
+
 /**
  * 检查命令（可能包含链式操作符）是否全部在白名单内
  * 链式命令中的每个 segment 都必须独立通过白名单检查
  */
 export function isCommandAllowed(cmd: string, extra: readonly string[] = []): boolean {
+  // 只读判定必须保守：含重定向/后台/命令替换时不视为只读
+  if (hasReadOnlyUnsafeSyntax(cmd)) return false
   // 如果没有链式操作符，直接检查
   if (!hasShellOperator(cmd)) return isAllowed(cmd, extra)
 

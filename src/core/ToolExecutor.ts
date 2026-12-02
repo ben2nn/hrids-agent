@@ -103,18 +103,33 @@ export class ToolExecutor {
       isDestructive: tool.isDestructive, planSafe: tool.planSafe, filePath, ruleContent,
     }
 
+    // 规则层先行：持久化规则（alwaysDeny/deniedPaths/allowedPaths/alwaysAllow/alwaysAsk）、
+    // 会话批准与 craft/plan 语义全部由 PermissionManager 裁决。UI 回调只在规则未决
+    // （ask 模式下未被批准/未命中的写操作）时承担询问职责——若 UI 回调直接旁路规则层，
+    // 宿主注册弹窗后 alwaysDeny 等策略将全部失效，craft 模式也会被弹窗打断。
+    const isPlanMode = this.permissions.getMode() === 'plan'
     let allowed: boolean
     let sessionApproved = false
+    let matchedRule: string | undefined
     const onPermissionRequest = this.deps.getOnPermissionRequest?.()
-    // plan 模式下跳过 onPermissionRequest 回调：写操作应由 PermissionManager 自动拒绝，
-    // 而非弹出权限对话框等待用户响应（该 Promise 永远不会被 resolve，导致引擎卡死）
-    const isPlanMode = this.permissions.getMode() === 'plan'
-    if (onPermissionRequest && !permReq.isReadonly && !permReq.planSafe && !isPlanMode) {
+    const rule = this.permissions.checkRules(permReq)
+    if (rule.decision === 'allow') {
+      allowed = true
+      this.permissions.recordAllowed()
+    } else if (rule.decision === 'deny') {
+      allowed = false
+      matchedRule = rule.matchedRule
+      this.permissions.recordDenied()
+    } else if (onPermissionRequest && !isPlanMode) {
+      // 规则未决 → 交由 UI 裁决（plan 模式不询问，走下方 check 的直接拒绝）
       this.events.permissionRequest(tc.name, description, permReq.isReadonly, tc.id, permReq.isDestructive, permReq.ruleContent)
       allowed = await onPermissionRequest(permReq)
       if (allowed) {
         this.permissions.approveSession(tc.name, ruleContent)
         sessionApproved = true
+        this.permissions.recordAllowed()
+      } else {
+        this.permissions.recordDenied()
       }
     } else {
       allowed = await this.permissions.check(permReq)
@@ -127,6 +142,8 @@ export class ToolExecutor {
       if (this.permissions.getMode() === 'plan') {
         denyReason = '[Plan 模式] 此操作在规划模式下被禁止。请继续完成规划，不要尝试执行写操作。'
         this.events.planBlocked(tc.id, tc.name, denyReason)
+      } else if (matchedRule) {
+        denyReason = `此操作被权限规则拒绝（${matchedRule}）。请勿以相同方式重试，改用其他方式完成任务。`
       } else if (this.permissions.isDenialThresholdReached()) {
         const { consecutive, total } = this.permissions.getDenialState()
         denyReason = `用户拒绝了此操作（已连续拒绝 ${consecutive} 次，会话内共拒绝 ${total} 次）。请停止尝试此类操作，直接询问用户希望如何处理。`
@@ -220,15 +237,18 @@ export class ToolExecutor {
       : (this.deps.defaultToolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS)
 
     // 执行工具（超时 + abort 竞争）
-    const toolPromise: Promise<ToolResult> = tool!.execute(effectiveInput as never, { onLog })
+    const toolPromise: Promise<ToolResult> = tool!.execute(effectiveInput as never, { onLog, signal: abortSignal })
       .then(r => r)
       .catch((e: unknown) => ({
         type: 'error' as const,
         message: `工具执行异常 [${tc.name}]: ${e instanceof Error ? e.message : String(e)}`,
       }))
 
-    const timeoutPromise: Promise<ToolResult> = new Promise(resolve =>
-      setTimeout(() => resolve({ type: 'error', message: `工具执行超时（超过 ${toolTimeoutMs / 1000}s）：${tc.name}` }), toolTimeoutMs))
+    // 定时器句柄：工具完成后必须清理，否则每次调用遗留一个最长 toolTimeoutMs 的定时器
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    const timeoutPromise: Promise<ToolResult> = new Promise(resolve => {
+      timeoutTimer = setTimeout(() => resolve({ type: 'error', message: `工具执行超时（超过 ${toolTimeoutMs / 1000}s）：${tc.name}` }), toolTimeoutMs)
+    })
 
     let abortListener: (() => void) | undefined
     const abortPromise: Promise<ToolResult> = new Promise(resolve => {
@@ -246,10 +266,12 @@ export class ToolExecutor {
     // 日志轮询 + 等待完成
     let finalResult: ToolResult | undefined = undefined
     while (true) {
+      let tickTimer: ReturnType<typeof setTimeout> | undefined
       const raceOrTick = await Promise.race([
         racePromise,
-        new Promise<'tick'>(r => setTimeout(() => r('tick'), TOOL_LOG_POLL_MS)),
+        new Promise<'tick'>(resolve => { tickTimer = setTimeout(() => resolve('tick'), TOOL_LOG_POLL_MS) }),
       ])
+      if (tickTimer) clearTimeout(tickTimer)
       while (logQueue.length > 0) {
         this.events.toolProgress(tc.id, tc.name, logQueue.shift()!)
       }
@@ -257,6 +279,10 @@ export class ToolExecutor {
         finalResult = raceOrTick
         break
       }
+    }
+
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer)
     }
 
     if (abortListener) {

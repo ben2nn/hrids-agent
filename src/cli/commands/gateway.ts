@@ -11,6 +11,8 @@ export interface GatewayCommandOpts {
   port?: string
   host?: string
   token?: string
+  users?: Array<{ username: string; password: string }>
+  allowPlaintextPasswords?: boolean
 }
 
 export async function runGatewayCommand(opts: GatewayCommandOpts): Promise<void> {
@@ -21,7 +23,8 @@ export async function runGatewayCommand(opts: GatewayCommandOpts): Promise<void>
     gatewayPort: opts.port ?? String(config.gateway?.port ?? 3282),
     gatewayHost: opts.host ?? config.gateway?.host ?? '127.0.0.1',
     gatewayToken: opts.token ?? config.gateway?.token,
-    gatewayUsers: config.gateway?.users,
+    gatewayUsers: opts.users ?? config.gateway?.users,
+    allowPlaintextPasswords: opts.allowPlaintextPasswords ?? config.gateway?.allowPlaintextPasswords,
   })
 }
 
@@ -32,6 +35,7 @@ export interface GatewayModeOpts {
   gatewayHost: string
   gatewayToken?: string
   gatewayUsers?: Array<{ username: string; password: string }>
+  allowPlaintextPasswords?: boolean
 }
 
 export async function runGatewayMode(opts: GatewayModeOpts): Promise<void> {
@@ -49,6 +53,7 @@ export async function runGatewayMode(opts: GatewayModeOpts): Promise<void> {
     host: opts.gatewayHost,
     authToken: opts.gatewayToken,
     users: opts.gatewayUsers,
+    allowPlaintextPasswords: opts.allowPlaintextPasswords,
   })
   await gateway.start()
 

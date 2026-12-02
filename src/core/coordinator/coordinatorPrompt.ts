@@ -642,13 +642,28 @@ function buildProfilesReferenceSection(
 
   const lines: string[] = ['# 可用智能体角色']
   for (const p of selectable) {
-    const modelHint = p.model ? ` (模型: ${p.model})` : ''
-    const tagsHint = p.tags && p.tags.length > 0 ? ` [${p.tags.join(', ')}]` : ''
-    lines.push(` - **${p.name}**${tagsHint}: ${p.description}${modelHint}`)
+    // Profile 来自外部文件：name/model 去换行与标记，description/tags 用边界标记包裹
+    const safeName = p.name.replace(/[\r\n<>]/g, '').slice(0, 64)
+    const safeModel = p.model?.replace(/[\r\n<>]/g, '').slice(0, 100)
+    const modelHint = safeModel ? ` (模型: ${safeModel})` : ''
+    const tagsHint = p.tags && p.tags.length > 0
+      ? ` [${p.tags.map(t => wrapExternalProfileField(t)).join(', ')}]`
+      : ''
+    lines.push(` - **${safeName}**${tagsHint}: ${wrapExternalProfileField(p.description)}${modelHint}`)
   }
   lines.push('')
   lines.push('使用 agent 或 agent_spawn 工具时，传入 profile 参数指定角色。coordinator 可根据任务类型自动匹配最合适的 profile。')
   return lines.join('\n')
+}
+
+/** 外部 profile 文本统一用边界标记包裹，避免指令注入 */
+function wrapExternalProfileField(value: string): string {
+  const cleaned = value
+    .replace(/<\/?external-profile>/gi, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 500)
+  return `<external-profile>${cleaned}</external-profile>`
 }
 
 // ─────────────────────────────────────────────

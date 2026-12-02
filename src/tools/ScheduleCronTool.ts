@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from '
 import { join } from 'path'
 import type { ToolDef } from '../core/Tool.js'
 import { getCurrentSessionId } from '../core/sessionContext.js'
+import { isValidSessionId } from '../core/SessionStore.js'
 import { getConfigDir } from '../core/Config.js'
 import { invalidateFileCache } from './FileReadTool.js'
 
@@ -27,6 +28,7 @@ export interface CronJob {
   startDate?: string   // 生效开始日期（ISO 日期字符串，如 "2026-05-01"）
   endDate?: string     // 生效结束日期（ISO 日期字符串，如 "2026-12-31"）
   sessionId?: string   // 归属会话 ID（Gateway 多会话下精确路由触发目标）
+  timezone?: string    // IANA 时区（如 Asia/Shanghai）；缺省使用进程本地时区
 }
 
 // ── 持久化 ──────────────────────────────────────────────────────────────────
@@ -195,6 +197,90 @@ function parseNextRun(expression: string, fromTime?: number): number | undefined
   }
 }
 
+// ── 时区支持 ──────────────────────────────────────────────────────
+
+const formatterCache = new Map<string, Intl.DateTimeFormat>()
+
+function getWallFormatter(timezone: string): Intl.DateTimeFormat {
+  let formatter = formatterCache.get(timezone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    })
+    formatterCache.set(timezone, formatter)
+  }
+  return formatter
+}
+
+export function isValidTimezone(timezone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: timezone })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function fieldAllows(field: string, value: number, min: number, max: number): boolean {
+  return nextValueInField(field, value, min, max) === value
+}
+
+/** 按指定时区的墙钟时间计算下次执行（分钟级迭代，最多 366 天） */
+export function parseNextRunInTimezone(
+  expression: string,
+  timezone: string,
+  fromTime?: number,
+): number | undefined {
+  if (!isValidTimezone(timezone)) return undefined
+  const parts = expression.trim().split(/\s+/)
+  if (parts.length !== 5) return undefined
+  const [minField, hourField, domField, monField, dowField] = parts as [string, string, string, string, string]
+  const normalizedDowField = dowField.replace(/\b7\b/g, '0')
+
+  const start = Math.ceil((fromTime ?? Date.now()) / 60_000) * 60_000
+  const deadline = start + 366 * 24 * 60 * 60 * 1000
+  const formatter = getWallFormatter(timezone)
+
+  for (let candidate = start; candidate <= deadline; candidate += 60_000) {
+    const wall = formatter.formatToParts(new Date(candidate))
+    const values: Record<string, number> = {}
+    for (const part of wall) {
+      if (part.type === 'year' || part.type === 'month' || part.type === 'day'
+        || part.type === 'hour' || part.type === 'minute') {
+        values[part.type] = parseInt(part.value, 10)
+      }
+    }
+    const year = values.year ?? 0
+    const month = values.month ?? 0
+    const day = values.day ?? 0
+    const hour = values.hour ?? 0
+    const minute = values.minute ?? 0
+    if (hour === 24) continue
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay()
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+
+    if (!fieldAllows(monField, month, 1, 12)) continue
+    if (!fieldAllows(domField, day, 1, daysInMonth)) continue
+    if (normalizedDowField !== '*' && !fieldAllows(normalizedDowField, dow, 0, 6)) continue
+    if (!fieldAllows(hourField, hour, 0, 23)) continue
+    if (!fieldAllows(minField, minute, 0, 59)) continue
+    return candidate
+  }
+  return undefined
+}
+
+/** 统一入口：有时间区时走时区解析，否则走本地解析 */
+export function computeNextRun(expression: string, timezone?: string, fromTime?: number): number | undefined {
+  if (timezone) return parseNextRunInTimezone(expression, timezone, fromTime)
+  return parseNextRun(expression, fromTime)
+}
+
+function formatCronTime(ts: number, timezone?: string): string {
+  return new Date(ts).toLocaleString('zh-CN', timezone ? { timeZone: timezone } : undefined)
+}
+
 // ── 判断 cron 表达式是否为周期性（含通配符）────────────────────────────────
 
 // 判断 cron 表达式是否为周期性任务。
@@ -225,7 +311,6 @@ export function setCronTriggerCallback(cb: (job: CronJob) => void) {
 
 /** 导出 parseNextRun 供外部（server.ts）复用 */
 export { parseNextRun as parseCronNextRun }
-
 /** 供外部（server.ts POST /crons）调用，注册新创建的任务到调度器 */
 export function scheduleNewJob(job: CronJob) {
   scheduleJob(job)
@@ -288,10 +373,18 @@ function scheduleJob(job: CronJob) {
   // 计算下次执行时间：优先使用已保存的 nextRunAt，若已过期则重新计算
   let nextRun = job.nextRunAt
   let delay = nextRun ? nextRun - now : -1
+  // 宽松补跑：进程短暂离线错过的任务，在 grace 窗口内立即补跑一次
+  const MISSED_RUN_GRACE_MS = 5 * 60 * 1000
+  const missedWithinGrace = nextRun !== undefined
+    && delay <= 0
+    && now - nextRun <= MISSED_RUN_GRACE_MS
+  if (missedWithinGrace) {
+    delay = 100
+  }
 
   if (delay <= 0) {
     // 已过期或未设置，重新计算（传入 fromTime 影响起算点）
-    nextRun = parseNextRun(job.expression, fromTime)
+    nextRun = computeNextRun(job.expression, job.timezone, fromTime)
     if (!nextRun) {
       console.warn(`[cron] 无法解析 cron 表达式，跳过任务: ${job.id} (${job.expression})`)
       return
@@ -333,7 +426,7 @@ function scheduleJob(job: CronJob) {
           } else {
             // 周期性任务：更新执行记录并重新调度
             crons[idx]!.lastRunAt = Date.now()
-            crons[idx]!.nextRunAt = parseNextRun(job.expression)
+            crons[idx]!.nextRunAt = computeNextRun(job.expression, crons[idx]!.timezone)
             saveCrons(crons)
             scheduleJob(crons[idx]!)
           }
@@ -373,7 +466,7 @@ export function restoreScheduledJobs() {
 
 const createSchema = z.object({
   action: z.literal('create'),
-  expression: z.string().describe('cron 表达式（5位：分 时 日 月 周），例如 "0 9 * * 1-5" 表示工作日早9点'),
+  expression: z.string().max(100).describe('cron 表达式（5位：分 时 日 月 周），例如 "0 9 * * 1-5" 表示工作日早9点'),
   description: z.string().describe('任务的人类可读描述，例如"每天早9点汇报昨日进展"'),
   task: z.string().describe('触发时注入给工作者的任务 prompt，应自包含、无需额外上下文'),
   once: z.preprocess(v => v === 'true' || v === true ? true : v === 'false' || v === false ? false : v, z.boolean().optional()).describe(
@@ -383,6 +476,7 @@ const createSchema = z.object({
     '- once=true：仅当任务明确只执行一次时才设为 true，如"今天查一次天气"、"这次提醒我"、"明天早上叫我起床"（特定日期/时间，不重复）\n' +
     '⚠️ 含有"每"字或周期性描述的任务绝对不能设为 once=true'
   ),
+  timezone: z.string().max(64).optional().describe('IANA 时区，如 Asia/Shanghai；缺省使用本机时区'),
 })
 
 const deleteSchema = z.object({
@@ -452,8 +546,8 @@ cron 表达式格式（5位）：分 时 日 月 周
       const lines = crons.map(c => {
         const status = c.enabled ? '✅ 启用' : '⏸ 禁用'
         const onceTag = c.once ? ' 🔂一次性' : ''
-        const next = c.nextRunAt ? `下次: ${new Date(c.nextRunAt).toLocaleString('zh-CN')}` : '未调度'
-        const last = c.lastRunAt ? `上次: ${new Date(c.lastRunAt).toLocaleString('zh-CN')}` : '从未执行'
+        const next = c.nextRunAt ? `下次: ${formatCronTime(c.nextRunAt, c.timezone)}` : '未调度'
+        const last = c.lastRunAt ? `上次: ${formatCronTime(c.lastRunAt, c.timezone)}` : '从未执行'
         return `[${c.id}] ${status}${onceTag} | ${c.expression} | ${c.description}\n  ${next} | ${last}\n  任务: ${c.task.slice(0, 80)}${c.task.length > 80 ? '...' : ''}`
       })
       return { type: 'success', output: `共 ${crons.length} 个定时任务:\n\n${lines.join('\n\n')}` }
@@ -468,7 +562,10 @@ cron 表达式格式（5位）：分 时 日 月 周
 
       try {
       // ── 去重检查：相同 expression + description 的任务已存在时，直接返回已有任务 ──
-      const sessionId = getCurrentSessionId()
+      const sessionId = (() => {
+        const raw = getCurrentSessionId()
+        return raw && isValidSessionId(raw) ? raw : undefined
+      })()
       const crons = loadCrons()
       const duplicate = crons.find(c =>
         c.expression === input.expression &&
@@ -478,7 +575,7 @@ cron 表达式格式（5位）：分 时 日 月 周
       )
       if (duplicate) {
         const nextStr = duplicate.nextRunAt
-          ? `下次执行: ${new Date(duplicate.nextRunAt).toLocaleString('zh-CN')}`
+          ? `下次执行: ${formatCronTime(duplicate.nextRunAt, duplicate.timezone)}`
           : '未调度'
         return {
           type: 'success',
@@ -487,7 +584,17 @@ cron 表达式格式（5位）：分 时 日 月 周
       }
 
       const id = `cron-${Date.now().toString(36)}`
-      const nextRunAt = parseNextRun(input.expression)
+      if (input.timezone && !isValidTimezone(input.timezone)) {
+        return { type: 'error', message: `无效的时区: ${input.timezone}` }
+      }
+      const nextRunAt = computeNextRun(input.expression, input.timezone)
+      if (nextRunAt === undefined) {
+        return { type: 'error', message: `无效的 cron 表达式: ${input.expression}` }
+      }
+      // 配额：防止单会话创建无限定时任务
+      if (crons.length >= 100) {
+        return { type: 'error', message: '定时任务数量已达上限（100）' }
+      }
 
       // 自动推断 once：如果 cron 表达式含有 * 或 */n 通配符（周期性），强制 once=false
       const isRecurring = isRecurringExpression(input.expression)
@@ -503,13 +610,14 @@ cron 表达式格式（5位）：分 时 日 月 周
         enabled: true,
         once,
         ...(sessionId ? { sessionId } : {}),
+        ...(input.timezone ? { timezone: input.timezone } : {}),
       }
       crons.push(job)
       saveCrons(crons)
       scheduleJob(job)
 
       const nextStr = nextRunAt
-        ? `下次执行: ${new Date(nextRunAt).toLocaleString('zh-CN')}`
+        ? `下次执行: ${formatCronTime(nextRunAt, input.timezone)}`
         : '（无法解析下次执行时间，请检查 cron 表达式）'
       const onceStr = job.once ? '\n⚠️ 一次性任务：触发后将自动删除' : '\n🔁 周期性任务：将持续重复执行'
       const correctedStr = (isRecurring && input.once === true) ? '\n📌 注意：检测到周期性 cron 表达式，已自动将 once 修正为 false' : ''

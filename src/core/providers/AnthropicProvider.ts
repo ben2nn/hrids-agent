@@ -5,6 +5,7 @@ import type { ToolDef } from '../Tool.js'
 import type { ChatMessage, LLMProvider, ModelType, ProviderConfig, StreamChunk } from './types.js'
 
 import { logger } from '../logger.js'
+import { LlmError, sanitizeErrorForLog } from '../LlmError.js'
 import { STATIC_SECTION_COUNT } from '../coordinator/coordinatorPrompt.js'
 
 const log = logger.child({ component: 'anthropic-provider' })
@@ -212,8 +213,16 @@ export class AnthropicProvider implements LLMProvider {
         }
       }
     } catch (err) {
-      log.error('流式请求失败', { model: this.model, error: String(err) })
-      throw err
+      const classified = LlmError.fromUnknown(err)
+      log.error('流式请求失败', { model: this.model, code: classified.code, error: sanitizeErrorForLog(err) })
+      // 不把 SDK 原始 message 继续向上抛，避免 prompt 片段进入日志/前端
+      throw new LlmError(
+        classified.code,
+        sanitizeErrorForLog(err),
+        classified.retryable,
+        classified.retryAfterMs,
+        err,
+      )
     }
 
     yield { type: 'done', thinkingSignature }

@@ -6,7 +6,7 @@ import { join } from 'path'
 import type { McpServerConfig } from '../tools/McpTool.js'
 import type { CustomProviderConfig } from './providers/registry.js'
 import { normalizeProvider } from './providers/registry.js'
-import { loadYamlFile, saveYamlFile } from './YamlLoader.js'
+import { loadYamlFile, saveYamlFile, tryLoadYamlFile } from './YamlLoader.js'
 import { loadProviderProfiles } from './providers/ProviderProfileLoader.js'
 import { logger, type LogLevel } from './logger.js'
 
@@ -64,6 +64,29 @@ export interface ModelFallbackGroup {
   baseUrl?: string
 }
 
+// ── API Key 环境变量引用 ──────────────────────────────────────
+// 支持 apiKey: "${ENV_VAR}" 或 apiKey: "env:ENV_VAR"，避免配置文件明文保存密钥。
+
+function resolveSecretRef(value?: string): string | undefined {
+  if (!value) return value
+  const trimmed = value.trim()
+  const match = /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(trimmed)
+    ?? /^env:([A-Z_][A-Z0-9_]*)$/.exec(trimmed)
+  if (!match) return value
+  return process.env[match[1]!] ?? ''
+}
+
+function resolveModelTypeSecrets<T extends ModelTypeConfig>(config: T | undefined): T | undefined {
+  if (!config) return config
+  return {
+    ...config,
+    fallbacks: config.fallbacks?.map(group => ({
+      ...group,
+      apiKey: resolveSecretRef(group.apiKey),
+    })),
+  }
+}
+
 // ── 模型类型配置 ──────────────────────────────────────────────
 
 export interface ModelTypeConfig {
@@ -108,6 +131,8 @@ export interface AgentBehaviorConfig {
   maxTurns?: number
   /** 单次任务最大费用上限（USD，超出后中止） */
   maxBudgetUsd?: number
+  /** 辅助模型（压缩摘要/记忆提炼/技能沉淀专用）；未配置沿用主模型 */
+  auxiliaryModel?: string
   /** 默认工作目录（可被 --cwd 覆盖） */
   cwd?: string
   /** 会话结束后用 LLM 提炼记忆 */
@@ -116,6 +141,8 @@ export interface AgentBehaviorConfig {
   autoDistillSkill?: boolean
   /** 自动压缩上下文的 token 阈值，超过后触发 LLM 摘要压缩。默认 100000 */
   autoCompactThreshold?: number
+  /** 渐进式工具披露：第一轮只暴露只读+规划工具，后续轮次开放全部（实验性） */
+  progressiveTools?: boolean
   /** 启动时自动清理过期会话，false 可完全禁用。默认 true */
   autoPruneSessions?: boolean
   /** 自动清理时至少保留的最近会话数，默认 50 */
@@ -129,7 +156,11 @@ export interface AgentBehaviorConfig {
 export interface GatewayUser {
   /** 用户名 */
   username: string
-  /** 密码（支持明文或 scrypt 哈希格式：scrypt:hex(salt):hex(hash)） */
+  /**
+   * 密码（支持明文或 scrypt 哈希格式：scrypt:hex(salt):hex(hash)）。
+   * 明文密码默认拒绝登录（见 allowPlaintextPasswords）；推荐使用哈希格式，
+   * 登录验证成功后明文会自动升级为哈希并写回 config.yaml。
+   */
   password: string
 }
 
@@ -142,6 +173,11 @@ export interface GatewayConfig {
   token?: string
   /** 用户列表（配置后启用用户名/密码登录，登录成功后颁发 token） */
   users?: GatewayUser[]
+  /**
+   * 是否接受明文密码登录（默认 false：仅接受 scrypt: 哈希格式）。
+   * 设为 true 仅建议用于本地测试——开启后明文验证成功仍会自动升级为哈希。
+   */
+  allowPlaintextPasswords?: boolean
 }
 
 // ── 日志 / UI 配置 ────────────────────────────────────────────
@@ -188,6 +224,8 @@ export interface AgentProfile {
   maxBudgetUsd?: number
   isolated?: boolean
   autoSelectable?: boolean
+  /** 显式角色；优先于 metadata.role */
+  role?: 'main' | 'leaf' | 'orchestrator'
   metadata?: Record<string, string>
 }
 
@@ -201,6 +239,8 @@ export interface MultiAgentConfig {
   profileDirs?: string[]
   autoSelectProfiles?: boolean
   allowRecursiveAgent?: boolean
+  /** 子智能体最大嵌套深度（默认 2；达到上限后只允许 leaf 角色） */
+  maxSpawnDepth?: number
 }
 
 export interface ToolPermissionPolicy {
@@ -297,6 +337,7 @@ export interface ResolvedConfig extends AgentConfig {
   memoryCondense?: boolean
   autoDistillSkill?: boolean
   autoCompactThreshold?: number
+  progressiveTools?: boolean
   // logging 分组展开
   logLevel: 'debug' | 'info' | 'warn' | 'error'
   theme: 'default' | 'minimal'
@@ -313,6 +354,8 @@ const DEFAULTS = {
     maxTurns: 50,
     memoryCondense: true,
     autoDistillSkill: false,
+    progressiveTools: false,
+    auxiliaryModel: undefined as string | undefined,
     autoPruneSessions: true,
     pruneKeepCount: 50,
     pruneMaxAgeDays: 90,
@@ -339,6 +382,7 @@ const DEFAULTS = {
     defaultTimeoutMs: 300000,
     autoSelectProfiles: true,
     allowRecursiveAgent: false,
+    maxSpawnDepth: 2,
     profiles: [],
     profileDirs: [],
   } as MultiAgentConfig,
@@ -379,12 +423,13 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
   }
 
   // 合并 agent 分组
-  const agent: Omit<Required<AgentBehaviorConfig>, 'maxBudgetUsd'> & { maxBudgetUsd?: number } = {
+  const agent: Omit<Required<AgentBehaviorConfig>, 'maxBudgetUsd' | 'auxiliaryModel'> & { maxBudgetUsd?: number; auxiliaryModel?: string } = {
     model:          clean.agent?.model           ?? DEFAULTS.agent.model,
     permissionMode: clean.agent?.permissionMode ?? DEFAULTS.agent.permissionMode,
     maxTokens:      clean.agent?.maxTokens      ?? DEFAULTS.agent.maxTokens,
     maxTurns:       clean.agent?.maxTurns        ?? DEFAULTS.agent.maxTurns,
     maxBudgetUsd:   clean.agent?.maxBudgetUsd    ?? undefined,
+    auxiliaryModel: clean.agent?.auxiliaryModel  ?? undefined,
     cwd:            clean.agent?.cwd             ?? '',
     memoryCondense: clean.agent?.memoryCondense  ?? DEFAULTS.agent.memoryCondense,
     autoDistillSkill: clean.agent?.autoDistillSkill ?? DEFAULTS.agent.autoDistillSkill,
@@ -392,6 +437,7 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
     pruneKeepCount:    clean.agent?.pruneKeepCount    ?? DEFAULTS.agent.pruneKeepCount,
     pruneMaxAgeDays:   clean.agent?.pruneMaxAgeDays   ?? DEFAULTS.agent.pruneMaxAgeDays,
     autoCompactThreshold: clean.agent?.autoCompactThreshold ?? 100000,
+    progressiveTools: clean.agent?.progressiveTools ?? DEFAULTS.agent.progressiveTools,
   }
 
   // 合并 logging 分组
@@ -430,13 +476,13 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
     // 基础字段
     model:    agent.model,
     provider: clean.provider,
-    apiKey:   clean.apiKey,
+    apiKey:   resolveSecretRef(clean.apiKey),
     baseUrl:  clean.baseUrl,
     // 模型配置
-    llm:        clean.llm,
-    vision:     clean.vision,
-    speech:     clean.speech,
-    embedding:  clean.embedding,
+    llm:        resolveModelTypeSecrets(clean.llm),
+    vision:     resolveModelTypeSecrets(clean.vision),
+    speech:     resolveModelTypeSecrets(clean.speech),
+    embedding:  resolveModelTypeSecrets(clean.embedding),
     // 存储
     vectorStore,
     // 分组配置
@@ -464,6 +510,7 @@ function normalize(raw: Partial<AgentConfig>): ResolvedConfig {
     memoryCondense:   agent.memoryCondense,
     autoDistillSkill: agent.autoDistillSkill,
     autoCompactThreshold: agent.autoCompactThreshold,
+    progressiveTools: agent.progressiveTools,
     logLevel:         logging.level,
     theme:            logging.theme,
   }
@@ -577,20 +624,43 @@ function loadMcpFile(): McpServerConfig[] {
   }
 }
 
+/** 深合并普通对象；数组与原始值整体替换，patch 中的 null 视为显式清除 */
+function deepMergePlain<T>(base: T, patch: unknown): T {
+  if (patch === undefined) return base
+  const isPlain = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v)
+  if (isPlain(base) && isPlain(patch)) {
+    const out: Record<string, unknown> = { ...base }
+    for (const [k, v] of Object.entries(patch)) {
+      out[k] = k in base ? deepMergePlain(base[k], v) : v
+    }
+    return out as T
+  }
+  return patch as T
+}
+
 export function saveConfig(patch: Partial<AgentConfig>) {
   ensureConfigDir()
-  const current = loadConfig()
+  // 以原始 YAML 为合并基准（而非 loadConfig() 的解析结果）：
+  // - ${ENV_VAR} / env:ENV 密钥引用按引用写回，不会固化为明文
+  // - mcp.json / providers 目录的运行时合并项不会被复制进 config.yaml
+  const current = tryLoadYamlFile<Partial<AgentConfig>>(getConfigYamlFile()) ?? {}
 
   // 将顶层 model 字段同步到 agent.model（如果 patch 中有 model 但没有 agent.model）
   const mergedPatch = { ...patch }
   if (patch.model && !patch.agent?.model) {
-    mergedPatch.agent = { ...patch.agent, model: patch.model }
+    mergedPatch.agent = { ...(patch.agent ?? {}), model: patch.model }
   }
 
-  const updated = normalize({ ...current, ...mergedPatch })
-  saveYamlFile(getConfigYamlFile(), updated)
-  _cachedConfig = updated
-  _cachedMtime = existsSync(getConfigYamlFile()) ? statSync(getConfigYamlFile()).mtimeMs : 0
+  // 深合并：gateway PUT /config 只传 agent.permissionMode 等部分字段时，不丢失分组内其他配置
+  const merged = deepMergePlain(current, mergedPatch)
+  // 落盘写原始合并结果，保留密钥引用与注释字段
+  saveYamlFile(getConfigYamlFile(), merged)
+  // 缓存按 loadConfig() 的完整语义重建（含 mcp.json / providers 目录合并），
+  // 不能直接缓存 normalize(merged) —— 那会丢失运行时合并项
+  _cachedConfig = null
+  _cachedMtime = 0
+  loadConfig()
 }
 
 /** 清除单例缓存（测试用） */

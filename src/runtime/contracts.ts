@@ -52,6 +52,9 @@ export type TurnAction =
   | { type: 'steer' }
 
 // ── Inbox ───────────────────────────────────────────────────
+// 注意：以下为队列的目标语义。当前实现中 AgentLoop 仅消费 steer
+//（Step 边界 pollSteer），submit/notify/inject 由宿主层消费，
+// 详见 runtime/inbox/inbox.ts 头部的"当前消费点"说明。
 
 export type InboxItemKind = 'user' | 'system' | 'steer' | 'notify' | 'inject'
 

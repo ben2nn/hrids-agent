@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto'
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, renameSync } from 'fs'
 import { join } from 'path'
 import type { KernelEvent } from './KernelEvent.js'
+import { SessionLog } from '../runtime/events/session-log.js'
 
 // ══════════════════════════════════════════════════════════════════
 // 主存储类型：ChatMessage（与 LLM API 格式一致）
@@ -735,6 +736,9 @@ export class ConversationStore {
   private evtStorage: JsonlEventStorage | null = null
   private savedEvtCount = 0
 
+  // 事实源：SessionLog（session.jsonl）；messages.jsonl 为派生缓存
+  private sessionLog: SessionLog | null = null
+
   // LLM 投影预处理状态
   private latestPreprocessed: ContentBlock[] | null = null
   private prunedToolCallIds = new Set<string>()
@@ -743,16 +747,22 @@ export class ConversationStore {
     if (sessionDir) {
       this.msgStorage = new JsonlMessageStorage(sessionDir)
       this.evtStorage = new JsonlEventStorage(sessionDir)
+      this.sessionLog = new SessionLog(sessionDir)
     }
   }
 
   // ── 消息追加（主存储）──────────────────────────────────────────
 
-  /** 追加 ChatMessage 到主存储 */
+  /** 追加 ChatMessage 到主存储（session.jsonl 是唯一事实源） */
   appendMessage(...msgs: ChatMessage[]): void {
     if (msgs.length === 0) return
     this.messages.push(...msgs)
-    this.saveMessages()
+    if (this.sessionLog) {
+      for (const message of msgs) {
+        this.sessionLog.appendMessage(message, { save: false })
+      }
+      this.sessionLog.save()
+    }
   }
 
   /** 追加消息但不持久化 */
@@ -761,6 +771,11 @@ export class ConversationStore {
     const BATCH = 5000
     for (let i = 0; i < msgs.length; i += BATCH) {
       this.messages.push(...msgs.slice(i, i + BATCH))
+    }
+    if (this.sessionLog) {
+      for (const message of msgs) {
+        this.sessionLog.appendMessage(message, { save: false })
+      }
     }
   }
 
@@ -784,8 +799,11 @@ export class ConversationStore {
 
   // ── 替换（会话切换）────────────────────────────────────────────
 
-  /** 替换整个消息日志（会话切换） */
-  replaceMessages(messages: ChatMessage[]): void {
+  /** 替换整个消息日志（会话切换/压缩） */
+  replaceMessages(
+    messages: ChatMessage[],
+    meta: { type?: 'compaction' | 'session_reset'; summary?: string; reason?: string } = {},
+  ): void {
     if (!Array.isArray(messages)) {
       process.stderr.write('[ConversationStore] replaceMessages 收到非数组参数，已忽略\n')
       return
@@ -793,8 +811,10 @@ export class ConversationStore {
     this.messages = [...messages]
     this.latestPreprocessed = null
     this.prunedToolCallIds.clear()
+    if (this.sessionLog) {
+      this.sessionLog.replaceMessages(this.messages, meta)
+    }
     this.savedMsgCount = 0
-    this.forceRewriteMessages()
   }
 
   /** 替换整个事件日志 */
@@ -838,6 +858,9 @@ export class ConversationStore {
     this.prunedToolCallIds.clear()
     this.savedMsgCount = 0
     this.savedEvtCount = 0
+    this.sessionLog?.reset()
+    // messages.jsonl 是派生缓存，必须同步清空：
+    // 否则下次 loadFromDisk 时"session.jsonl 为空但缓存有数据"分支会把旧消息复活导入事实源
     this.forceRewriteMessages()
     this.forceRewriteEvents()
   }
@@ -866,34 +889,49 @@ export class ConversationStore {
 
   // ── 持久化 ────────────────────────────────────────────────────
 
-  /** 从磁盘加载（messages.jsonl + events.jsonl） */
+  /** 从磁盘加载（优先 session.jsonl，兼容旧 messages.jsonl） */
   loadFromDisk(sessionDir: string): void {
     if (!this.msgStorage) this.msgStorage = new JsonlMessageStorage(sessionDir)
     if (!this.evtStorage) this.evtStorage = new JsonlEventStorage(sessionDir)
-    this.messages = this.msgStorage.load()
-    this.events = this.evtStorage.load()
-    this.savedMsgCount = this.messages.length
-    this.savedEvtCount = this.events.length
+    if (!this.sessionLog) this.sessionLog = new SessionLog(sessionDir)
+    this.loadStorages()
   }
 
   /** 切换存储后端 */
   switchStorage(sessionDir: string): void {
     this.msgStorage = new JsonlMessageStorage(sessionDir)
     this.evtStorage = new JsonlEventStorage(sessionDir)
-    this.messages = this.msgStorage.load()
-    this.events = this.evtStorage.load()
-    this.savedMsgCount = this.messages.length
-    this.savedEvtCount = this.events.length
+    this.sessionLog = new SessionLog(sessionDir)
+    this.loadStorages()
   }
 
-  /** 增量保存消息到磁盘 */
-  private saveMessages(): void {
-    if (!this.msgStorage) return
-    const newMsgs = this.messages.slice(this.savedMsgCount)
-    if (newMsgs.length > 0) {
-      this.msgStorage.append(newMsgs)
-      this.savedMsgCount = this.messages.length
+  private loadStorages(): void {
+    this.events = this.evtStorage?.load() ?? []
+
+    const cachedMessages = this.msgStorage?.load() ?? []
+    const hasSessionLog = this.sessionLog?.load() ?? false
+
+    if (hasSessionLog) {
+      const derived = this.sessionLog!.deriveMessages()
+      if (derived.length === 0 && cachedMessages.length > 0) {
+        // 极端情况：session.jsonl 为空但旧缓存有数据 → 以缓存迁移
+        this.messages = cachedMessages
+        this.sessionLog!.importMessages(this.messages)
+      } else {
+        this.messages = derived
+        // messages.jsonl 仅作为派生缓存，保持与事实源一致
+        this.msgStorage?.rewrite(this.messages)
+      }
+    } else {
+      // 旧会话：从 messages.jsonl 迁移，首次写出 session.jsonl
+      this.messages = cachedMessages
+      if (this.messages.length > 0) {
+        this.sessionLog?.importMessages(this.messages)
+      }
     }
+
+    this.savedMsgCount = this.messages.length
+    this.savedEvtCount = this.events.length
   }
 
   /** 增量保存事件到磁盘 */
@@ -926,12 +964,13 @@ export class ConversationStore {
   forceRewriteDisk(): void {
     this.forceRewriteMessages()
     this.forceRewriteEvents()
+    this.sessionLog?.rewrite()
   }
 
-  /** 保存到磁盘（兼容旧接口） */
+  /** 保存到磁盘（兼容旧接口；消息事实源由 SessionLog 负责） */
   saveToDisk(): void {
-    this.saveMessages()
     this.saveEvents()
+    this.sessionLog?.save()
   }
 }
 

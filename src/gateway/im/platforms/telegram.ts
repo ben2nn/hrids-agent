@@ -167,7 +167,7 @@ export class TelegramAdapter extends BasePlatformAdapter {
   private bot: TelegramBotInstance | null = null
   private telegramConfig: TelegramConfig
   /** 已处理的消息 ID 集合（去重，最多保留 1000 条） */
-  private processedIds = new Set<number>()
+  private processedIds = new Set<string>()
 
   constructor(config: TelegramConfig) {
     super('telegram', config)
@@ -352,9 +352,10 @@ export class TelegramAdapter extends BasePlatformAdapter {
   // ── 私有方法 ────────────────────────────────────────────────────────────────
 
   private async onMessage(msg: TGMessage): Promise<void> {
-    // 去重
-    if (this.processedIds.has(msg.message_id)) return
-    this.processedIds.add(msg.message_id)
+    // 去重：message_id 仅在单个 chat 内唯一
+    const dedupeKey = `${msg.chat.id}:${msg.message_id}`
+    if (this.processedIds.has(dedupeKey)) return
+    this.processedIds.add(dedupeKey)
     if (this.processedIds.size > 1000) {
       // 保留最近 500 条，丢弃最旧的（Set 迭代顺序 = 插入顺序）
       const ids = [...this.processedIds]

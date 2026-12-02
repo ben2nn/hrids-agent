@@ -1,23 +1,31 @@
 // 会话管理器 —— 管理 agent 进程的生命周期
-import { existsSync, readFileSync, statSync } from 'fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'fs'
+import { homedir } from 'os'
 import { join, resolve } from 'path'
 import { createProvider, createProviderFromConfig, createVisionProviderFromConfig } from '../core/providers/index.js'
 import { QueryEngine } from '../core/QueryEngine.js'
+import { getGlobalHooks } from '../runtime/hooks/registry.js'
+import { isDangerousRemovalPath } from '../core/pathSafety.js'
+import { getGoalStore } from '../runtime/goals/goal.js'
 import type { Message } from '../core/QueryEngine.js'
 import type { ContentBlock, ImageSource } from '../core/ConversationStore.js'
 import { PermissionManager } from '../core/PermissionManager.js'
 import { ALL_TOOLS } from '../tools/index.js'
 import { ToolRegistry } from '../core/ToolRegistry.js'
 import { clearFileCache } from '../tools/FileReadTool.js'
-import { createAgentTool } from '../tools/AgentTool.js'
+import { createAgentTool, createAgentSpawnTool, createAgentWaitTool, createAgentCancelTool, createAgentListTool } from '../tools/AgentTool.js'
+import { registerAgentTaskNotifier } from '../core/coordinator/AgentPool.js'
 import { loadMcpTools, disconnectAllMcp } from '../tools/McpTool.js'
 import { TeamManager } from '../core/coordinator/TeamManager.js'
 import { buildSystemContext, getSessionWorkDirPath } from '../core/ContextBuilder.js'
 import { getCoordinatorSystemPrompt, classifyTask } from '../core/coordinator/coordinatorPrompt.js'
-import { loadSessionMeta, saveSessionMeta, generateSessionId, archiveSession } from '../core/SessionStore.js'
+import { loadSessionMeta, saveSessionMeta, generateSessionId, archiveSession, isValidSessionId } from '../core/SessionStore.js'
 import { ConversationStore } from '../core/ConversationStore.js'
 import { createUserMessageEvent } from '../core/KernelEvent.js'
 import { loadConfig, getConfigDir } from '../core/Config.js'
+import { Inbox } from '../runtime/inbox/inbox.js'
+import type { InboxItem } from '../runtime/contracts.js'
+import { SessionLease } from '../runtime/session-lease.js'
 import { runWithCwd } from '../core/cwd.js'
 import { runWithSession } from '../core/sessionContext.js'
 import { resolveAskUser, setGatewayAskCallback } from '../tools/AskUserTool.js'
@@ -26,6 +34,7 @@ import { resolveDecision, setGatewayDecisionCallback } from '../tools/DecisionTo
 import { logger } from '../core/logger.js'
 import { auditLog } from '../core/audit.js'
 import { autoExtractMemories, autoDistillSkill } from '../core/postRunHooks.js'
+import { createAuxiliaryProvider } from '../core/providers/auxiliary.js'
 import { destroyMemoryStackForSession, destroyMemoryStoreForSession } from '../memory/index.js'
 import type { LLMProvider } from '../core/providers/types.js'
 import type { CreateSessionRequest, SessionInfo } from './types.js'
@@ -36,6 +45,12 @@ const log = logger.child({ component: 'gateway' })
 // 事件回放缓冲区容量（每个 session 最多缓存多少条事件）
 const REPLAY_BUFFER_SIZE = 200
 
+export interface PendingPermission {
+  resolve: (granted: boolean) => void
+  toolName: string
+  ruleContent?: string
+}
+
 export interface ManagedSession {
   info: SessionInfo
   engine: QueryEngine
@@ -43,10 +58,16 @@ export interface ManagedSession {
   permissions: PermissionManager
   subscribers: Set<WebSocket>
   idleTimer: ReturnType<typeof setTimeout> | null
-  pendingPermissions: Map<string, (granted: boolean) => void>
+  pendingPermissions: Map<string, PendingPermission>
   replayBuffer: object[]
   // 内部事件监听器（供 runMessageWithCallback 使用，避免 fake WebSocket）
   internalListeners: Set<(ev: { type: string; delta?: string; message?: string }) => void>
+  /** 运行期输入队列：忙碌时排队，支持 steer/inject */
+  inbox: Inbox
+  /** pump 是否正在消费 Inbox */
+  pumpRunning: boolean
+  /** 会话单写者租约（跨进程） */
+  lease: SessionLease | null
 }
 
 export interface SessionManagerConfig {
@@ -67,6 +88,25 @@ export class SessionManager {
       maxSessions: config.maxSessions ?? 20,
       authToken: config.authToken,
     }
+    // 后台子智能体完成 → 通知父会话 Inbox（不打断当前回合）
+    registerAgentTaskNotifier((parentSessionId, task) => {
+      const parent = this.sessions.get(parentSessionId)
+      if (!parent) return
+      const schemaNote = task.schemaValid === undefined
+        ? ''
+        : task.schemaValid ? '，schema 校验通过' : `，schema 校验失败: ${(task.schemaErrors ?? []).join('; ')}`
+      const content = task.status === 'completed'
+        ? `[子智能体完成] ${task.description}（任务 ${task.id}${schemaNote}）。需要结果时调用 agent_wait。`
+        : `[子智能体失败] ${task.description}（任务 ${task.id}）：${task.error ?? '未知错误'}`
+      parent.inbox.notify({
+        id: `notify-${task.id}`,
+        kind: 'notify',
+        content,
+        createdAt: Date.now(),
+      })
+      this.broadcast(parent, { type: 'agent_notification', taskId: task.id, content })
+      if (parent.info.status !== 'busy') this.pumpSession(parent)
+    })
   }
 
   /** 注册 cron → IM 推送回调（由 PlatformManager 在启动后调用） */
@@ -92,6 +132,9 @@ export class SessionManager {
     const model = req.model ?? agentConfig.model
     // resume 时复用原会话 id，保持会话连续性；否则生成新 id
     const sessionId = req.resume ?? generateSessionId()
+    if (!isValidSessionId(sessionId)) {
+      throw new Error(`非法会话 ID: ${sessionId}`)
+    }
 
     // resume 时从磁盘读取原会话 title
     const resumeMeta = req.resume ? loadSessionMeta(req.resume) : null
@@ -139,6 +182,9 @@ export class SessionManager {
       pendingPermissions: new Map(),
       replayBuffer: [],
       internalListeners: new Set(),
+      inbox: new Inbox(),
+      pumpRunning: false,
+      lease: null,
     }
 
     const permissions = new PermissionManager(
@@ -170,30 +216,50 @@ export class SessionManager {
             resolve(false)
           }, 5 * 60 * 1000)
 
-          session.pendingPermissions.set(key, (granted) => {
-            clearTimeout(timer)
-            session.pendingPermissions.delete(key)
-            auditLog({
-              sessionId,
-              action: 'permission_check',
-              resource: permReq.toolName,
-              result: granted ? 'allowed' : 'denied',
-              details: { description: permReq.description },
-            })
-            resolve(granted)
+          session.pendingPermissions.set(key, {
+            toolName: permReq.toolName,
+            ruleContent: permReq.ruleContent,
+            resolve: (granted) => {
+              clearTimeout(timer)
+              session.pendingPermissions.delete(key)
+              auditLog({
+                sessionId,
+                action: 'permission_check',
+                resource: permReq.toolName,
+                result: granted ? 'allowed' : 'denied',
+                details: { description: permReq.description },
+              })
+              resolve(granted)
+            },
           })
         })
       },
     )
 
+    // 单写者租约：先于 MCP/引擎/会话存储初始化获取，避免失败时污染已有会话
+    const sessionDir = join(getConfigDir(), 'sessions', sessionId)
+    const lease = SessionLease.acquire(sessionDir)
+    if (!lease) {
+      throw new Error(`会话 ${sessionId} 正在被其他进程使用（单写者租约）`)
+    }
+    // 后台自动续约：消息处理时的 renew 保留，另加周期续约覆盖空闲窗口
+    //（空闲超时默认 30 分钟 > 租约 TTL 10 分钟，多进程部署时防止接管后双写）
+    lease.startAutoRenew()
+    session.lease = lease
+
+    try {
     // 加载 MCP 工具（绑定到当前会话，避免跨会话共享连接）
-    const mcpTools = agentConfig.mcpServers.length > 0
+    const mcpTools = agentConfig.mcpServers.length > 0 && agentConfig.toolPermissions?.allowMcpTools === true
       ? await loadMcpTools(agentConfig.mcpServers, sessionId)
       : []
 
     const tools = [
       ...ALL_TOOLS,
       createAgentTool(),
+      createAgentSpawnTool(),
+      createAgentWaitTool(),
+      createAgentCancelTool(),
+      createAgentListTool(),
       ...mcpTools,
     ]
 
@@ -202,7 +268,6 @@ export class SessionManager {
     // 恢复已有会话或新建：加载双存储（messages.jsonl + events.jsonl）
     let store: ConversationStore | undefined
     if (req.resume) {
-      const sessionDir = join(getConfigDir(), 'sessions', req.resume)
       store = new ConversationStore()
       store.switchStorage(sessionDir)
     }
@@ -223,8 +288,23 @@ export class SessionManager {
       uploadsDir: join(getConfigDir(), 'sessions', sessionId, 'uploads'),
       sessionId,
       resumed: !!req.resume,
+      auxiliaryProvider: createAuxiliaryProvider(agentConfig) ?? undefined,
+      progressiveTools: agentConfig.agent?.progressiveTools === true,
     }, store)
     session.permissions = permissions
+
+    // Step 边界插话：当前请求结束后立即注入，无需等整个 run 结束
+    session.engine.setSteerPoller(() => {
+      const items = session.inbox.claim('next-step')
+      if (items.length === 0) return null
+      return items
+        .map(item => item.kind === 'steer'
+          ? `[用户插话] ${this.inboxText(item)}`
+          : this.inboxText(item))
+        .join('\n\n')
+    })
+    // 请求级 steer：中断在途 LLM 请求，插话在下一个 Step 注入
+    session.inbox.setSteerHandler(() => session.engine.requestSteer())
 
     // 注册压缩前归档回调：保留完整历史，workDir 不变
     session.engine.onBeforeCompact = async (summary: string) => {
@@ -267,7 +347,19 @@ export class SessionManager {
 
     this.sessions.set(sessionId, session)
     this.resetIdleTimer(session)
+    void getGlobalHooks().emit('session:start', {
+      sessionId,
+      model: session.info.model,
+      permissionMode: session.info.permissionMode,
+    })
     return session
+    } catch (err) {
+      lease.release()
+      session.lease = null
+      try { await disconnectAllMcp(sessionId) } catch { /* 清理失败不掩盖原始错误 */ }
+      TeamManager.destroySession(sessionId)
+      throw err
+    }
   }
 
   getSession(id: string): ManagedSession | undefined {
@@ -293,10 +385,13 @@ export class SessionManager {
 
     if (session.idleTimer) clearTimeout(session.idleTimer)
     session.engine.abort()
+    session.inbox.reset()
+    session.lease?.release()
+    session.lease = null
 
     // 拒绝所有待处理的权限询问
-    for (const resolve of session.pendingPermissions.values()) {
-      resolve(false)
+    for (const pending of session.pendingPermissions.values()) {
+      pending.resolve(false)
     }
     session.pendingPermissions.clear()
 
@@ -317,6 +412,7 @@ export class SessionManager {
     destroyMemoryStackForSession(id)
     destroyMemoryStoreForSession(id)
     this.sessions.delete(id)
+    void getGlobalHooks().emit('session:end', { sessionId: id, reason: 'destroyed' })
     clearFileCache()
   }
 
@@ -502,7 +598,7 @@ export class SessionManager {
     try {
       await runWithCwd(session.info.cwd, () =>
         runWithSession(sessionId, () =>
-          this._runMessageInContext(session, sessionId, content, attachments, undefined)
+          this._runWithContinuation(session, sessionId, content, attachments)
         )
       )
     } finally {
@@ -518,20 +614,172 @@ export class SessionManager {
 
     // 在会话自己的 cwd 上下文中运行，与其他并发会话完全隔离
     // 同时注入 sessionId 上下文，供工具层获取会话级 TeamManager
-    return runWithCwd(session.info.cwd, () =>
+    const promise = runWithCwd(session.info.cwd, () =>
       runWithSession(sessionId, () =>
-        this._runMessageInContext(session, sessionId, content, attachments, cronJob)
+        this._runWithContinuation(session, sessionId, content, attachments, cronJob)
       )
     )
+    // 外部直接调用（cron/IM）完成后，继续消费 Inbox
+    return promise.finally(() => this.pumpSession(session))
+  }
+
+  /**
+   * 在同一个消息生命周期内串行处理轮次上限自动续跑。
+   * 不绕过 Inbox pump，避免续跑与排队消息并发执行或消息被丢弃。
+   */
+  private async _runWithContinuation(
+    session: ManagedSession,
+    sessionId: string,
+    content: string,
+    attachments?: Array<{ name: string; data: string; mediaType: string }>,
+    cronJob?: { id: string; description: string },
+  ): Promise<void> {
+    let nextContent = content
+    let nextAttachments = attachments
+    let nextCronJob = cronJob
+    let systemContinuation = false
+    // turn_limit 自动续跑护栏：无上限续跑会形成持续消耗 LLM 的死循环
+    const maxAutoContinuations = 3
+    let autoContinuations = 0
+    const goalStore = getGoalStore()
+    const goalId = goalStore.activeForSession(sessionId)?.id ?? null
+    let goalDrivenRounds = 0
+
+    for (;;) {
+      const hitTurnLimit = await this._runMessageInContext(
+        session,
+        sessionId,
+        nextContent,
+        nextAttachments,
+        nextCronJob,
+        systemContinuation,
+      )
+      if (hitTurnLimit) {
+        // 护栏 1：次数上限
+        if (++autoContinuations > maxAutoContinuations) {
+          log.warn('轮次上限自动续跑次数已达上限，停止续跑', { sessionId, max: maxAutoContinuations })
+          return
+        }
+        // 护栏 2：有用户排队输入时让 Inbox 优先，不自动抢占回合
+        const pending = session.inbox.peek('next-turn') + session.inbox.peek('next-step')
+          + session.inbox.peek('inject') + session.inbox.peek('notify')
+        if (pending > 0) {
+          log.info('轮次上限，但 Inbox 有排队输入，交还给 pump 处理', { sessionId, pending })
+          return
+        }
+        log.info('轮次上限，自动续跑', { sessionId, permMode: session.permissions.getMode(), round: autoContinuations })
+        nextContent = '[系统提示] 请继续执行之前未完成的任务，从中断处接着做。'
+        nextAttachments = undefined
+        nextCronJob = undefined
+        systemContinuation = true
+        continue
+      }
+
+      // Goal Round 自动驱动：目标仍 active 且回合/预算未耗尽时，自动开启下一轮
+      if (!goalId) return
+      const goal = goalStore.get(goalId)
+      if (!goal || goal.status !== 'active') return
+      if (goal.rounds >= goal.maxRounds) return
+      if (goal.maxBudgetUsd > 0 && goal.costUsd >= goal.maxBudgetUsd) return
+      // 有用户排队输入时让 Inbox 优先，不自动抢占回合
+      const pending = session.inbox.peek('next-turn') + session.inbox.peek('next-step')
+        + session.inbox.peek('inject') + session.inbox.peek('notify')
+      if (pending > 0) return
+      if (++goalDrivenRounds >= goal.maxRounds) return
+
+      log.info('目标自动续跑', { sessionId, goalId, round: goal.rounds })
+      nextContent = '[目标继续] 继续推进当前目标，直到完成或达到回合/预算上限。'
+      nextAttachments = undefined
+      nextCronJob = undefined
+      systemContinuation = true
+    }
+  }
+
+  /** 将消息放入会话 Inbox；忙碌时排队，空闲时启动 pump */
+  private enqueueMessage(
+    session: ManagedSession,
+    kind: InboxItem['kind'],
+    content: string,
+    attachments?: Array<{ name: string; data: string; mediaType: string }>,
+  ): void {
+    const item: InboxItem = {
+      id: `inbox-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      kind,
+      content,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      createdAt: Date.now(),
+    }
+    session.inbox.submit(item)
+
+    if (session.info.status === 'busy') {
+      this.broadcast(session, {
+        type: 'queued',
+        position: session.inbox.peek('next-turn'),
+      })
+      return
+    }
+    this.pumpSession(session)
+  }
+
+  /** 消费 Inbox：next-step（steer/inject）与 next-turn 合并为一次 runMessage */
+  private pumpSession(session: ManagedSession): void {
+    if (session.pumpRunning) return
+    session.pumpRunning = true
+
+    void (async () => {
+      try {
+        while (true) {
+          const steered = session.inbox.claim('next-step')
+          const injected = session.inbox.claim('inject')
+          const notified = session.inbox.claim('notify')
+          const turns = session.inbox.claim('next-turn')
+          const items = [...injected, ...notified, ...steered, ...turns]
+          if (items.length === 0) break
+
+          const content = items
+            .map(item => item.kind === 'steer'
+              ? `[用户插话] ${this.inboxText(item)}`
+              : this.inboxText(item))
+            .join('\n\n')
+          const attachments = items.flatMap(item => item.attachments ?? [])
+
+          try {
+            await this.runMessage(
+              session.info.id,
+              content,
+              attachments.length > 0 ? attachments : undefined,
+            )
+          } catch (err) {
+            log.error('Inbox 消息执行失败', { sessionId: session.info.id, error: String(err) })
+            this.broadcast(session, { type: 'error', message: `执行失败: ${String(err)}` })
+            session.info.status = 'ready'
+          }
+        }
+      } finally {
+        session.pumpRunning = false
+        const pending = session.inbox.peek('next-turn') + session.inbox.peek('next-step') + session.inbox.peek('inject') + session.inbox.peek('notify')
+        if (pending > 0) this.pumpSession(session)
+      }
+    })()
+  }
+
+  private inboxText(item: InboxItem): string {
+    if (typeof item.content === 'string') return item.content
+    return item.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map(block => block.text)
+      .join('')
   }
 
   // 实际执行逻辑（已在正确的 cwd 上下文中）
-  private async _runMessageInContext(session: ManagedSession, sessionId: string, content: string, attachments?: Array<{ name: string; data: string; mediaType: string }>, cronJob?: { id: string; description: string }, systemContinuation = false): Promise<void> {
+  private async _runMessageInContext(session: ManagedSession, sessionId: string, content: string, attachments?: Array<{ name: string; data: string; mediaType: string }>, cronJob?: { id: string; description: string }, systemContinuation = false): Promise<boolean> {
     // 生成本次请求的唯一 ID，用于前端消息分组
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
     
     // 设置 QueryEngine 的 requestId，用于 tool_result 关联
     session.engine.setRequestId(requestId)
+    // 续约会话租约（长任务期间保持持有权）
+    session.lease?.renew()
     // 设置触发来源，用于历史消息标记
     session.engine.setTrigger(cronJob ? 'cron' : 'user', cronJob?.description)
     
@@ -734,7 +982,7 @@ export class SessionManager {
       session.info.status = 'ready'
       session.info.lastActiveAt = Date.now()
       this.resetIdleTimer(session)
-      return
+      return false
     }
     // 根据消息内容动态注入任务相关扩展（skill 沉淀、爬虫、代码开发等规范）
     const types = classifyTask(content)
@@ -832,29 +1080,17 @@ ${writeTools.join('、')}
     }
 
     // 达到轮次上限：仅 ask/plan 模式会触发（craft 模式 QueryEngine 内部无限制）
-    // 无论是否有 todo，都自动续跑——用户选 ask/plan 是为了控制写操作权限，
-    // 不是为了每 N 轮被打断。continuation_needed 只用于 LLM 主动停下的场景。
-    if (hitTurnLimit) {
-      log.info('轮次上限，自动续跑', { sessionId, permMode: session.permissions.getMode() })
-      // 以系统身份续跑：不广播 request_start，不记录 lastUserMessage，不在前端显示为用户消息
-      // QueryEngine 在 turn_limit 时已往 history 注入了 [系统提示]，此处直接触发下一轮执行
-      void runWithCwd(session.info.cwd, () =>
-        runWithSession(sessionId, () =>
-          this._runMessageInContext(session, sessionId, '[系统提示] 请继续执行之前未完成的任务，从中断处接着做。', undefined, undefined, true)
-        )
-      ).catch((err) => {
-        log.error('轮次上限续跑失败', { sessionId, error: String(err) })
-        this.broadcast(session, { type: 'error', requestId, message: `自动续跑失败: ${String(err)}` })
-      })
-      return
+    // 由调用方 _runWithContinuation 串行续跑，避免绕过 Inbox pump。
+    if (!hitTurnLimit) {
+      // 后台钩子：记忆提炼 + Skill 自动沉淀（不阻塞响应）
+      const cfg = loadConfig()
+      const memoryCondense = cfg.agent?.memoryCondense ?? false
+      const skillDistill = cfg.agent?.autoDistillSkill ?? false
+      const aux = createAuxiliaryProvider(cfg) ?? session.provider
+      void autoExtractMemories(session.engine, sessionId, aux, memoryCondense)
+      void autoDistillSkill(session.engine, aux, skillDistill)
     }
-
-    // 后台钩子：记忆提炼 + Skill 自动沉淀（不阻塞响应）
-    const cfg = loadConfig()
-    const memoryCondense = cfg.agent?.memoryCondense ?? false
-    const skillDistill = cfg.agent?.autoDistillSkill ?? false
-    void autoExtractMemories(session.engine, sessionId, session.provider, memoryCondense)
-    void autoDistillSkill(session.engine, session.provider, skillDistill)
+    return hitTurnLimit
   }
 
   // 处理客户端发来的控制消息
@@ -873,23 +1109,58 @@ ${writeTools.join('、')}
         const attachments = Array.isArray(msg.attachments)
           ? (msg.attachments as Array<{ name: string; data: string; mediaType: string }>)
           : undefined
-        void this.runMessage(sessionId, String(msg.content ?? ''), attachments).catch((err) => {
-          log.error('runMessage 未捕获异常', { sessionId, error: String(err) })
-          this.broadcast(session, { type: 'error', message: `执行失败: ${String(err)}` })
-          session.info.status = 'ready'
-        })
+        this.enqueueMessage(session, 'user', String(msg.content ?? ''), attachments)
         break
       }
       // 恢复中断的任务：直接注入"继续执行"指令，history 里已有中断上下文
       case 'resume':
-        void this.runMessage(sessionId, String(msg.content ?? '请继续执行之前未完成的任务，从中断处接着做。')).catch((err) => {
-          log.error('resume runMessage 未捕获异常', { sessionId, error: String(err) })
-          this.broadcast(session, { type: 'error', message: `恢复执行失败: ${String(err)}` })
-          session.info.status = 'ready'
+        this.enqueueMessage(session, 'system', String(msg.content ?? '请继续执行之前未完成的任务，从中断处接着做。'))
+        break
+      // 插话：进入下一 Step；当前回合结束后作为独立 user 消息执行
+      case 'steer': {
+        const attachments = Array.isArray(msg.attachments)
+          ? (msg.attachments as Array<{ name: string; data: string; mediaType: string }>)
+          : undefined
+        const item: InboxItem = {
+          id: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          kind: 'steer',
+          content: String(msg.content ?? ''),
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          createdAt: Date.now(),
+        }
+        session.inbox.steer(item)
+        this.broadcast(session, { type: 'steer_queued', content: item.content })
+        if (session.info.status !== 'busy') this.pumpSession(session)
+        break
+      }
+      // 查询队列
+      case 'queue':
+        this.broadcast(session, {
+          type: 'queue_status',
+          nextTurn: session.inbox.peek('next-turn'),
+          nextStep: session.inbox.peek('next-step'),
+          inject: session.inbox.peek('inject'),
+          notify: session.inbox.peek('notify'),
+        })
+        break
+      case 'status':
+        this.broadcast(session, {
+          type: 'session_status',
+          status: session.info.status,
+          busy: session.info.status === 'busy',
+          requestId: undefined,
+          queue: {
+            nextTurn: session.inbox.peek('next-turn'),
+            nextStep: session.inbox.peek('next-step'),
+            inject: session.inbox.peek('inject'),
+            notify: session.inbox.peek('notify'),
+          },
         })
         break
       case 'abort':
         session.engine.abort()
+        session.inbox.abort('user_abort')
+        this.broadcast(session, { type: 'queue_cleared' })
         break
       case 'user_reply':
         resolveAskUser(String(msg.answer ?? ''), sessionId)
@@ -911,20 +1182,17 @@ ${writeTools.join('、')}
         if (resolve) {
           log.info('收到权限回复', { sessionId, key, granted, permanent, sessionApprove })
           if (granted) {
-            // 解析 key 中的 toolName 和 ruleContent（key = "toolName::description"）
-            // ruleContent 由前端从 permission_request 的 ruleContent 字段回传
-            const ruleContent = msg.ruleContent ? String(msg.ruleContent) : undefined
-            const toolName = key.split('::')[0]
+            // 使用服务端记录的 toolName/ruleContent，禁止客户端扩大授权范围
+            const toolName = resolve.toolName
+            const ruleContent = resolve.ruleContent
             if (permanent) {
-              // 永久批准：持久化到磁盘
               const rule = ruleContent ? `${toolName}(${ruleContent})` : toolName
               session.permissions.approvePermanent(rule)
             } else if (sessionApprove) {
-              // 会话内批准：精确到内容级
               session.permissions.approveSession(toolName, ruleContent)
             }
           }
-          resolve(granted)
+          resolve.resolve(granted)
         }
         break
       }
@@ -941,8 +1209,13 @@ ${writeTools.join('、')}
             this.broadcast(session, { type: 'error', message: `路径不存在或不是目录: ${cwd}` })
             break
           }
-          session.info.cwd = resolved
-          this.broadcast(session, { type: 'cwd_changed', cwd: resolved })
+          const real = realpathSync(resolved)
+          if (real === homedir() || isDangerousRemovalPath(real)) {
+            this.broadcast(session, { type: 'error', message: `不允许切换到系统/主目录级路径: ${cwd}` })
+            break
+          }
+          session.info.cwd = real
+          this.broadcast(session, { type: 'cwd_changed', cwd: real })
         }
         break
       }
@@ -962,6 +1235,7 @@ ${writeTools.join('、')}
           if (session.info.status === 'busy') {
             session.engine.abort()
           }
+          session.inbox.abort('clear_history')
           session.engine.clearHistory()
           saveSessionMeta(sessionId, { model: session.info.model, workDir: session.info.cwd, messageCount: 0 })
           this.broadcast(session, { type: 'history_cleared' })

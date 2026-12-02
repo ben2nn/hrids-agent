@@ -4,6 +4,7 @@ import type { ToolDef } from '../Tool.js'
 import type { ChatMessage, LLMProvider, ModelType, ProviderConfig, StreamChunk } from './types.js'
 
 import { logger } from '../logger.js'
+import { sanitizeProviderError } from '../LlmError.js'
 import { zodToJsonSchema } from '../schema.js'
 
 const log = logger.child({ component: 'openai-provider' })
@@ -238,9 +239,9 @@ export class OpenAIProvider implements LLMProvider {
 
     if (!res.ok) {
       const err = await res.text()
-      log.error('API 请求失败', { provider: this.name, model: this.model, status: res.status, body: err.slice(0, 500) })
-      // 截断响应体，避免泄露敏感信息（如 prompt 片段、token 等）
-      throw new Error(`${this.name} API 错误 ${res.status}: ${err.slice(0, 200)}`)
+      const safeError = sanitizeProviderError(res.status, err)
+      log.error('API 请求失败', { provider: this.name, model: this.model, status: res.status, error: safeError })
+      throw new Error(`${this.name} API 错误 ${safeError}`)
     }
 
     if (!res.body) throw new Error(`${this.name} API 返回空响应体`)

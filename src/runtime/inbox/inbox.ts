@@ -7,6 +7,17 @@
 //   - notify: 通知，不打断当前回合；到达 continuing 时结束当前回合并开新回合
 //   - inject: 只加入模型上下文，不唤醒调度
 //   - claim:  纯删除并返回（领取 ≠ 提交）
+//
+// ── 当前消费点（实现状态）────────────────────────────────────────
+// AgentLoop 只直接消费 steer：Step 边界经 AgentLoopHost.pollSteer 领取
+//（子智能体场景同时领取 inject），steer 提交时经 steerHandler 中断在途 LLM 请求。
+// 其余队列由宿主实现消费：
+//   - submit（next-turn）：Gateway SessionManager 的消息泵（busy 时入队、空闲时 pump）；
+//     CLI 模式无排队（并发 run 由 QueryEngine.running 保护直接拒绝）
+//   - notify：SessionManager 的子任务完成通知（仅父会话空闲时 pump，
+//     即"不打断当前回合"）；AgentLoop 不消费 notify
+//   - inject（父引擎场景）：暂无消费点，仅子智能体经 steerPoller 领取
+// claim 是删除性读取：宿主与 Loop 不会重复消费同一条目。
 
 import type { InboxItem, InboxTarget } from '../contracts.js'
 

@@ -165,6 +165,13 @@ const DENIAL_LIMITS = {
 
 // ── PermissionManager ─────────────────────────────────────────────────────────
 
+/** 规则层裁决结果：ask 表示规则未决，需要询问用户（onAsk / UI 回调） */
+export interface RuleDecision {
+  decision: 'allow' | 'deny' | 'ask'
+  /** 命中的规则文本（deny 时用于生成可操作的拒绝理由） */
+  matchedRule?: string
+}
+
 export class PermissionManager {
   private mode: PermissionMode
   // 会话内临时批准（不持久化）
@@ -194,30 +201,49 @@ export class PermissionManager {
     // 写操作频率远低于读操作，实际 I/O 开销可接受
     this.rules = loadRules()
 
-    const result = await this._check(req)
+    const decision = this.checkRules(req)
 
-    // 更新拒绝追踪
+    if (decision.decision === 'allow') {
+      this.denial.consecutive = 0
+      return true
+    }
+    if (decision.decision === 'deny') {
+      this.denial.consecutive++
+      this.denial.total++
+      return false
+    }
+
+    // 规则未决：交由 onAsk（终端 / TUI / Gateway 的具体实现）裁决
+    const result = await this.onAsk(req)
     if (result) {
-      this.denial.consecutive = 0  // 成功则重置连续计数
+      this.denial.consecutive = 0
     } else {
       this.denial.consecutive++
       this.denial.total++
     }
-
     return result
   }
 
-  private async _check(req: PermissionRequest): Promise<boolean> {
+  /**
+   * 规则层裁决：只依据持久化规则、会话批准与权限模式判定，
+   * 不触发 onAsk、不更新拒绝追踪。ask 结果表示需要用户裁决。
+   *
+   * 供 ToolExecutor 等宿主在派发 UI 询问前先行调用——UI 回调只能
+   * 处理规则未决的请求，不得绕过 alwaysDeny/路径规则等持久化策略。
+   */
+  checkRules(req: PermissionRequest): RuleDecision {
     // 只读操作始终允许
-    if (req.isReadonly) return true
+    if (req.isReadonly) return { decision: 'allow' }
 
     // 永久拒绝规则（优先级最高）
-    if (this.rules.alwaysDeny.some(rule => requestMatchesRule(req, rule))) return false
+    for (const rule of this.rules.alwaysDeny) {
+      if (requestMatchesRule(req, rule)) return { decision: 'deny', matchedRule: rule }
+    }
 
     // 路径级拒绝规则（次高优先级）
     if (req.filePath && this.rules.deniedPaths.length > 0) {
       for (const rule of this.rules.deniedPaths) {
-        if (matchesPathRule(req.filePath, rule)) return false
+        if (matchesPathRule(req.filePath, rule)) return { decision: 'deny', matchedRule: rule }
       }
     }
 
@@ -227,40 +253,52 @@ export class PermissionManager {
     // 规则实现，例如 "bash(rm *)" 或 "bash(git *)"。
     if (req.filePath && this.rules.allowedPaths.length > 0) {
       const allowed = this.rules.allowedPaths.some(rule => matchesPathRule(req.filePath!, rule))
-      if (!allowed) {
-        return this.onAsk(req)
-      }
+      if (!allowed) return { decision: 'ask' }
     }
 
-    // 永久允许规则（在非 alwaysAsk 覆盖时生效）
-    // 注意：plan 模式下 alwaysAllow 无效，plan 模式是绝对只读的安全阀。
     const isAlwaysAllow = this.rules.alwaysAllow.some(rule => requestMatchesRule(req, rule))
     const isAlwaysAsk = this.rules.alwaysAsk.some(rule => requestMatchesRule(req, rule))
 
-    if (isAlwaysAllow && !isAlwaysAsk && this.mode !== 'plan') return true
+    // 永久允许规则（在非 alwaysAsk 覆盖时生效）
+    // 注意：plan 模式下 alwaysAllow 无效，plan 模式是绝对只读的安全阀。
+    if (isAlwaysAllow && !isAlwaysAsk && this.mode !== 'plan') {
+      const matched = this.rules.alwaysAllow.find(rule => requestMatchesRule(req, rule))
+      return { decision: 'allow', ...(matched ? { matchedRule: matched } : {}) }
+    }
 
     // alwaysAsk：无论模式如何，都强制询问（plan 模式下直接拒绝，不询问）
-    if (isAlwaysAsk && this.mode !== 'plan') return this.onAsk(req)
+    if (isAlwaysAsk && this.mode !== 'plan') return { decision: 'ask' }
 
     switch (this.mode) {
       case 'craft':
-        return true
+        return { decision: 'allow' }
 
       case 'plan':
         // plan 模式：planSafe 工具允许执行，其他写操作一律拒绝
-        if (req.planSafe) return true
-        return false
+        if (req.planSafe) return { decision: 'allow' }
+        return { decision: 'deny', matchedRule: 'plan（只读模式）' }
 
       case 'ask': {
         // 会话内已批准：先查内容级 key，再查工具级 key
         const contentKey = req.ruleContent ? `${req.toolName}::${req.ruleContent}` : null
-        if (contentKey && this.sessionApproved.has(contentKey)) return true
-        if (this.sessionApproved.has(req.toolName)) return true
+        if (contentKey && this.sessionApproved.has(contentKey)) return { decision: 'allow' }
+        if (this.sessionApproved.has(req.toolName)) return { decision: 'allow' }
         // planSafe 工具（todo/plan 等管理类工具）自动允许，无需用户确认
-        if (req.planSafe) return true
-        return this.onAsk(req)
+        if (req.planSafe) return { decision: 'allow' }
+        return { decision: 'ask' }
       }
     }
+  }
+
+  /** 拒绝追踪：供绕过 check() 的裁决路径（规则先行 + UI 裁决）维护会话内统计 */
+  recordDenied(): void {
+    this.denial.consecutive++
+    this.denial.total++
+  }
+
+  /** 拒绝追踪：裁决为允许时重置连续拒绝计数 */
+  recordAllowed(): void {
+    this.denial.consecutive = 0
   }
 
   /**

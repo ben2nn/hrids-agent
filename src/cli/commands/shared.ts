@@ -1,4 +1,5 @@
 // shared —— CLI 命令公共初始化逻辑
+import { join } from 'path'
 import { loadConfig, getConfigDir, hasMainAgentConfig } from '../../core/Config.js'
 import { QueryEngine } from '../../core/QueryEngine.js'
 import { PermissionManager } from '../../core/PermissionManager.js'
@@ -6,6 +7,7 @@ import { pruneOldSessions } from '../../core/SessionStore.js'
 import { buildSystemContext } from '../../core/ContextBuilder.js'
 import { getCoordinatorSystemPrompt, classifyTask } from '../../core/coordinator/coordinatorPrompt.js'
 import { initProfileLoader, listProfiles } from '../../core/coordinator/ProfileLoader.js'
+import { getGlobalHooks } from '../../runtime/hooks/registry.js'
 import { ALL_TOOLS } from '../../tools/index.js'
 import { ToolRegistry } from '../../core/ToolRegistry.js'
 import { getGlobalCwd } from '../../core/cwd.js'
@@ -15,7 +17,9 @@ import { TeamManager } from '../../core/coordinator/TeamManager.js'
 import { migrateOldMemoryStore } from '../../memory/index.js'
 import { logger } from '../../core/logger.js'
 import { setupProvider } from '../../bootstrap/setupProvider.js'
+import { createAuxiliaryProvider } from '../../core/providers/auxiliary.js'
 import { prepareSession, initSessionStorage } from '../../bootstrap/setupSession.js'
+import { SessionLease } from '../../runtime/session-lease.js'
 import type { LLMProvider } from '../../core/providers/index.js'
 import type { ConversationStore } from '../../core/ConversationStore.js'
 
@@ -38,6 +42,8 @@ export interface InitResult {
   buildPromptForMessage: (msg: string) => Promise<void>
   /** 延迟初始化会话存储（首次提问时调用，传入当前 sessionId） */
   initSession: (sessionId: string) => void
+  /** 辅助模型（后台上任务用）；null 表示沿用主 provider */
+  auxiliaryProvider: LLMProvider | null
 }
 
 export function fallbackStatusHandler(event: { type: string; provider: string; model: string; delayMs?: number; reason?: string }) {
@@ -113,7 +119,9 @@ export async function initCli(opts: BaseCliOpts & {
     ? new PermissionManager(permMode, async () => true)
     : new PermissionManager(permMode)
 
-  const mcpTools = config.mcpServers.length > 0 ? await loadMcpTools(config.mcpServers) : []
+  const mcpTools = config.mcpServers.length > 0 && config.toolPermissions?.allowMcpTools === true
+    ? await loadMcpTools(config.mcpServers)
+    : []
   const tools = [
     ...ALL_TOOLS,
     createAgentTool(), createAgentSpawnTool(), createAgentWaitTool(), createAgentCancelTool(), createAgentListTool(),
@@ -134,12 +142,54 @@ export async function initCli(opts: BaseCliOpts & {
     maxBudgetUsd: config.agent?.maxBudgetUsd, autoCompactThreshold: config.agent?.autoCompactThreshold,
     sessionId,
     resumed: !!opts.resume,
+    auxiliaryProvider: createAuxiliaryProvider(config) ?? undefined,
+    progressiveTools: config.agent?.progressiveTools === true,
   })
 
   // 立即初始化会话存储（确保事件从第一条消息就开始持久化）
-  initSessionStorage(engine, sessionId)
+  const acquireLease = (sid: string) => {
+    const lease = SessionLease.acquire(join(getConfigDir(), 'sessions', sid))
+    if (!lease) throw new Error(`会话 ${sid} 正在被其他进程使用（单写者租约）`)
+    // 后台自动续约：防止会话闲置超过 TTL 后被其他进程接管（双写）
+    lease.startAutoRenew()
+    return lease
+  }
 
-  const initSession = (sid: string) => initSessionStorage(engine, sid)
+  let currentSessionId = sessionId
+  let currentLease = acquireLease(sessionId)
+  try {
+    initSessionStorage(engine, sessionId)
+  } catch (err) {
+    currentLease.release()
+    throw err
+  }
+  process.once('exit', () => currentLease?.release())
+
+  const emitSessionStart = (sid: string) => {
+    void getGlobalHooks().emit('session:start', {
+      sessionId: sid,
+      model: provider.model ?? 'unknown',
+      permissionMode: permMode,
+    })
+  }
+  emitSessionStart(sessionId)
+
+  const initSession = (sid: string) => {
+    if (sid === currentSessionId) return
+    const next = acquireLease(sid)
+    try {
+      initSessionStorage(engine, sid)
+    } catch (err) {
+      next.release()
+      throw err
+    }
+    void getGlobalHooks().emit('session:end', { sessionId: currentSessionId, reason: 'switch' })
+    currentLease?.release()
+    currentLease = next
+    currentSessionId = sid
+    engine.setSessionId(sid)
+    emitSessionStart(sid)
+  }
 
   const buildPromptForMessage = async (msg: string): Promise<void> => {
     const types = classifyTask(msg)
@@ -149,5 +199,6 @@ export async function initCli(opts: BaseCliOpts & {
     engine.setSystemPrompt(fullPrompt)
   }
 
-  return { config, provider, engine, sessionId, store: engine.store, initialCwd, model, buildPromptForMessage, initSession }
+  const auxiliaryProvider = createAuxiliaryProvider(config)
+  return { config, provider, engine, sessionId, store: engine.store, initialCwd, model, buildPromptForMessage, initSession, auxiliaryProvider }
 }

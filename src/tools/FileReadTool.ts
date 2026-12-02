@@ -1,5 +1,5 @@
 import { readFileSync, existsSync, statSync } from 'fs'
-import { resolve } from 'path'
+import { resolveSafeToolPath } from '../core/pathSafety.js'
 import { z } from 'zod'
 import { buildTool } from '../core/Tool.js'
 import { getGlobalCwd } from '../core/cwd.js'
@@ -115,8 +115,12 @@ export const FileReadTool = buildTool({
   },
 
   async execute(input) {
-    // 相对路径基于当前工作目录解析，绝对路径保持不变
-    const filePath = resolve(getGlobalCwd(), input.path)
+    // 相对路径基于当前工作目录解析；realpath + 工作目录边界校验
+    const safety = resolveSafeToolPath(input.path, getGlobalCwd())
+    if (!safety.safe) {
+      return { type: 'error', message: safety.reason }
+    }
+    const filePath = safety.path
     if (!existsSync(filePath)) {
       return { type: 'error', message: `文件不存在: ${filePath}` }
     }

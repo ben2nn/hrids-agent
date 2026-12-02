@@ -54,7 +54,9 @@ export async function runChatCommand(opts: ChatCommandOpts): Promise<void> {
     memoryCondense: ctx.config.agent?.memoryCondense ?? false,
     skillDistill: ctx.config.agent?.autoDistillSkill ?? false,
     providerName: ctx.provider.name,
+    auxiliaryProvider: ctx.auxiliaryProvider,
     buildPromptForMessage: ctx.buildPromptForMessage,
+    initSession: ctx.initSession,
   })
 }
 
@@ -70,6 +72,8 @@ export interface InteractiveModeOpts {
   buildPromptForMessage: (msg: string) => Promise<void>
   /** 延迟初始化会话存储（首次提问时调用，传入当前 sessionId） */
   initSession?: (sessionId: string) => void
+  /** 辅助模型（后台任务）；null/undefined 沿用主 provider */
+  auxiliaryProvider?: LLMProvider | null
 }
 
 // ── stderr 拦截器 ──────────────────────────────────────────────────────────
@@ -131,8 +135,9 @@ export async function runInteractiveMode(
   engine.onAfterSend = () => {
     const { title, lastUserMessage } = extractSessionTitle(engine.store.getMessages())
     saveSessionMeta(sessionId, { model, workDir: initialCwd, messageCount: engine.store.getMessageCount(), title, lastUserMessage })
-    void autoExtractMemories(engine, sessionId, provider, memoryCondense)
-    void autoDistillSkill(engine, provider, skillDistill)
+    const aux = opts.auxiliaryProvider ?? provider
+    void autoExtractMemories(engine, sessionId, aux, memoryCondense)
+    void autoDistillSkill(engine, aux, skillDistill)
   }
 
   // ── 进入 alternate screen（参考 claude-code 的 DEC 1049 方案）──

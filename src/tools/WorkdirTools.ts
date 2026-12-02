@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { readdirSync, statSync, existsSync, rmSync } from 'fs'
-import { join } from 'path'
+import { join, resolve } from 'path'
 import type { ToolDef, ToolContext, ToolResult } from '../core/Tool.js'
 import { getGlobalCwd, ensureWorkDirForCurrentCwd } from '../core/cwd.js'
 import { getConfigDir } from '../core/Config.js'
+import { isWithinRoot } from '../core/pathSafety.js'
 import { logger } from '../core/logger.js'
 
 const log = logger.child({ component: 'workdir-tools' })
@@ -84,9 +85,9 @@ export const WorkdirCleanupTool: ToolDef<typeof cleanupSchema> = {
       return { type: 'success', output: `工作目录不存在: ${cwd}，无需清理` }
     }
 
-    // 安全检查：只允许清理 work/ 下的子目录
+    // 安全检查：只允许清理 work/ 下的子目录（路径段级判断，防止 work-evil 绕过）
     const workRoot = join(getConfigDir(), 'work')
-    if (!cwd.startsWith(workRoot)) {
+    if (!isWithinRoot(workRoot, cwd) || resolve(cwd) === resolve(workRoot)) {
       return { type: 'error', message: `安全限制：只能清理 ${workRoot} 下的工作目录` }
     }
 

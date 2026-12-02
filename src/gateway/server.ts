@@ -6,14 +6,16 @@ import { execFileSync } from 'child_process'
 import { randomBytes, timingSafeEqual, scryptSync } from 'crypto'
 import jwt from 'jsonwebtoken'
 import { SessionManager } from './SessionManager.js'
-import { listSessions as listDiskSessions, loadSessionMessages, loadArchive, loadSessionMeta, listArchives as listSessionArchives, deleteSessionFromDisk } from '../core/SessionStore.js'
+import { listSessions as listDiskSessions, loadSessionMessages, loadArchive, loadSessionMeta, listArchives as listSessionArchives, deleteSessionFromDisk, isValidSessionId } from '../core/SessionStore.js'
 import { eventLogToMessages } from '../core/ConversationStore.js'
+import { resolveSafeToolPath } from '../core/pathSafety.js'
 import { logger } from '../core/logger.js'
 import { load as parseYaml } from 'js-yaml'
 import type { CreateSessionRequest } from './types.js'
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, renameSync, openSync, readSync, closeSync } from 'fs'
 import { resolve, join, basename, extname } from 'path'
 import { loadConfig, saveConfig, getConfigDir } from '../core/Config.js'
+import { toYamlString } from '../core/YamlLoader.js'
 import mammoth from 'mammoth'
 import * as XLSX from 'xlsx'
 import { PlatformManager } from './im/PlatformManager.js'
@@ -33,8 +35,8 @@ export function hashPassword(password: string): string {
   return `scrypt:${salt.toString('hex')}:${hash.toString('hex')}`
 }
 
-/** 验证密码：支持 scrypt 哈希格式和明文回退 */
-function verifyPassword(stored: string, input: string): boolean {
+/** 验证密码：scrypt 哈希格式始终接受；明文仅在 allowPlaintext 时接受 */
+function verifyPassword(stored: string, input: string, allowPlaintext: boolean): boolean {
   if (stored.startsWith('scrypt:')) {
     const parts = stored.split(':')
     if (parts.length !== 3) return false
@@ -43,7 +45,9 @@ function verifyPassword(stored: string, input: string): boolean {
     const actualHash = scryptSync(input, salt, SCRYPT_KEYLEN)
     return timingSafeEqual(expectedHash, actualHash)
   }
-  // 明文回退（迁移期间兼容）
+  // 明文回退：默认拒绝（防止配置文件泄漏等同明文泄漏），
+  // 需显式 allowPlaintextPasswords: true；验证成功后登录流程会自动升级为哈希
+  if (!allowPlaintext) return false
   if (stored.length !== input.length) return false
   return timingSafeEqual(Buffer.from(stored), Buffer.from(input))
 }
@@ -55,19 +59,85 @@ function safeClientError(err: unknown): string {
   return msg.replace(/[A-Za-z]:\\[^\s"']+|\/[^\s"':]+/g, '<path>').slice(0, 200)
 }
 
-/** 清洗 mammoth 输出的 HTML，仅保留安全标签，防止 XSS */
-function sanitizeHtml(html: string): string {
-  // 移除 script/style 标签及内容
-  let safe = html.replace(/<\s*(script|style|iframe|object|embed|form)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-  // 移除 on* 事件属性和 javascript: 协议
-  safe = safe.replace(/\s+on\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, '')
-  safe = safe.replace(/href\s*=\s*["']?\s*javascript\s*:/gi, 'href="#"')
-  return safe
+/** 脱敏 MCP 配置：env 全部隐藏，args 中的 key/token/password 值隐藏 */
+function redactMcpConfig(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw
+  const clone = structuredClone(raw) as { mcpServers?: Record<string, unknown> }
+  const servers = clone.mcpServers
+  if (!servers || typeof servers !== 'object') return clone
+  for (const server of Object.values(servers)) {
+    if (!server || typeof server !== 'object') continue
+    const entry = server as Record<string, unknown>
+    if (entry.env && typeof entry.env === 'object') {
+      for (const key of Object.keys(entry.env as Record<string, unknown>)) {
+        ;(entry.env as Record<string, unknown>)[key] = '***'
+      }
+    }
+    if (Array.isArray(entry.args)) {
+      entry.args = entry.args.map(arg => typeof arg === 'string'
+        ? arg.replace(/((?:key|token|secret|password)[^=\s]*=)([^\s]+)/gi, '$1***')
+        : arg)
+    }
+  }
+  return clone
 }
 
-/** 原子写入 JSON 文件：先写 .tmp 再 rename，防止并发写入时文件损坏 */
+/** 生成唯一临时文件名，避免多进程/并发写互相覆盖 */
+function tmpPathFor(filePath: string): string {
+  return `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+}
+
+// ── config.yaml 脱敏（与 /mcp 同策略，M9）─────────────────────
+
+const REDACTED = '***'
+/** 秘密字段名（精确匹配，避免误伤 maxTokens 之类的普通字段） */
+const SECRET_KEY_RE = /^(api_?key|token|secret|password|passwd|pwd)$/i
+
+/** 深度脱敏配置对象：秘密字段值替换为 ***；env 对象（MCP）整体隐藏值 */
+export function redactConfigDeep(value: unknown, parentKey?: string): unknown {
+  if (Array.isArray(value)) return value.map(v => redactConfigDeep(v))
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === 'env' && v && typeof v === 'object' && !Array.isArray(v)) {
+      // MCP env：键名任意，值全部隐藏
+      out[k] = Object.fromEntries(
+        Object.keys(v as Record<string, unknown>).map(ek => [ek, REDACTED])
+      )
+    } else if (typeof v === 'string' && SECRET_KEY_RE.test(k)) {
+      out[k] = REDACTED
+    } else {
+      out[k] = redactConfigDeep(v, k)
+    }
+  }
+  return out
+}
+
+/** 保存时回填：提交内容中值为 *** 的秘密字段用磁盘上的原值（可能是 ${ENV} 引用）替换 */
+export function restoreRedacted(submitted: unknown, existing: unknown): unknown {
+  if (submitted === REDACTED) {
+    return typeof existing === 'string' ? existing : submitted
+  }
+  if (Array.isArray(submitted)) {
+    const ex = Array.isArray(existing) ? existing : []
+    return submitted.map((v, i) => restoreRedacted(v, ex[i]))
+  }
+  if (submitted && typeof submitted === 'object') {
+    const ex = existing && typeof existing === 'object' && !Array.isArray(existing)
+      ? existing as Record<string, unknown>
+      : {}
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(submitted as Record<string, unknown>)) {
+      out[k] = restoreRedacted(v, ex[k])
+    }
+    return out
+  }
+  return submitted
+}
+
+/** 原子写入 JSON 文件：先写唯一临时文件再 rename，防止并发写入时文件损坏 */
 function atomicWriteJson(filePath: string, data: unknown): void {
-  const tmp = filePath + '.tmp'
+  const tmp = tmpPathFor(filePath)
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8')
   renameSync(tmp, filePath)
 }
@@ -171,6 +241,8 @@ export interface GatewayConfig {
   corsOrigin?: string
   // 登录模式：配置用户列表后启用，登录成功颁发 JWT
   users?: Array<{ username: string; password: string }>
+  // 是否接受明文密码登录（默认 false，仅接受 scrypt: 哈希格式）
+  allowPlaintextPasswords?: boolean
   // JWT 签名密钥（登录模式自动生成，也可手动指定）
   jwtSecret?: string
 }
@@ -275,6 +347,15 @@ export function createGateway(config: GatewayConfig = {}) {
   const app = express()
   app.use(express.json({ limit: '50mb' }))
 
+  // 所有 /sessions/:id 路由统一校验会话 ID，防止路径穿越
+  app.param('id', (req, res, next, id: string) => {
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: '非法会话 ID' })
+      return
+    }
+    next()
+  })
+
   // 登录接口专用速率限制（5次/分钟/IP，防暴力破解）
   const loginLimiter = new RateLimiter(5, 60_000)
 
@@ -294,9 +375,29 @@ export function createGateway(config: GatewayConfig = {}) {
     next()
   })
 
-  // ── 全局 API 速率限制（/api/* 和 /sessions*）────────────────
+  // ── 跨站写请求防护（CSRF）──────────────────────────────────
+  // 浏览器跨站请求必带 Origin 头；非浏览器客户端（curl/IM 回调）不带，不受影响。
+  // CORS 头无法阻止"请求被执行"，无鉴权 + CORS * 时任意网页可跨站写 API，须在服务端拒绝。
+  const allowedExtraOrigins = new Set<string>(
+    config.corsOrigin && config.corsOrigin !== '*' ? [config.corsOrigin] : []
+  )
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api/') || req.path.startsWith('/sessions')) {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+    const origin = req.headers.origin
+    if (!origin) return next()
+    if (allowedExtraOrigins.has(origin)) return next()
+    try {
+      const o = new URL(origin)
+      if (req.headers.host && o.host === req.headers.host) return next()
+    } catch { /* 非法 Origin → 拒绝 */ }
+    log.warn('跨站写请求被拒绝', { origin, path: req.path, ip: req.ip })
+    res.status(403).json({ error: '跨站请求被拒绝' })
+  })
+
+  // ── 全局 API 速率限制（/api/*、/sessions* 及所有写请求）────────
+  app.use((req, res, next) => {
+    const isMutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'
+    if (req.path.startsWith('/api/') || req.path.startsWith('/sessions') || isMutating) {
       const ip = req.ip ?? 'unknown'
       if (!rateLimiter.check(ip)) {
         log.warn('API 速率限制触发', { ip, path: req.path })
@@ -326,15 +427,39 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
 
+    const allowPlaintext = config.allowPlaintextPasswords === true
     const matched = username && password && users.find(u =>
-      timingSafeCompare(u.username, username) && verifyPassword(u.password, password))
+      timingSafeCompare(u.username, username) && verifyPassword(u.password, password, allowPlaintext))
     if (!matched) {
+      // 明文密码被默认策略拒绝时，给出明确的迁移指引而不是无声失败
+      const plaintextUser = users.find(u => u.username === username && !u.password.startsWith('scrypt:'))
+      if (plaintextUser && !allowPlaintext) {
+        log.warn('明文密码登录被拒绝（默认仅接受 scrypt 哈希）', { username, ip: req.ip })
+        res.status(401).json({
+          error: '该用户配置的是明文密码，已被默认安全策略拒绝。'
+            + '请在 config.yaml 中改为 scrypt 哈希格式，或临时设置 gateway.allowPlaintextPasswords: true（登录成功后会自动升级为哈希）。',
+        })
+        return
+      }
       log.warn('登录失败', { username, ip: req.ip })
       res.status(401).json({ error: '用户名或密码错误' })
       return
     }
 
     log.info('登录成功', { username, ip: req.ip })
+
+    // 明文密码验证通过 → 立即升级为 scrypt 哈希并持久化，
+    // 消除"配置文件泄漏等同明文泄漏"的窗口（升级失败不影响本次登录）
+    if (!matched.password.startsWith('scrypt:')) {
+      const upgraded = hashPassword(password)
+      matched.password = upgraded
+      try {
+        saveConfig({ gateway: { users: users.map(u => ({ ...u })) } })
+        log.info('已将明文密码自动升级为 scrypt 哈希并写回 config.yaml', { username })
+      } catch (err) {
+        log.warn('明文密码升级持久化失败（本次进程内已生效）', { error: String(err) })
+      }
+    }
 
     if (hasStaticToken) {
       // Token 模式：验证用户身份后返回静态 token
@@ -465,6 +590,10 @@ export function createGateway(config: GatewayConfig = {}) {
         res.status(400).json({ error: 'cwd 包含非法字符' })
         return
       }
+      if (body.resume && !isValidSessionId(body.resume)) {
+        res.status(400).json({ error: 'resume 会话 ID 非法' })
+        return
+      }
       const session = await manager.createSession(body)
       // 返回完整的 SessionInfo，前端直接使用 session.id 等字段
       res.json(session.info)
@@ -541,8 +670,14 @@ export function createGateway(config: GatewayConfig = {}) {
     const file = join(dir, 'zhile-session.json')
     try {
       const body = req.body as { sessionId?: string | null }
+      if (body.sessionId && !isValidSessionId(body.sessionId)) {
+        res.status(400).json({ error: 'sessionId 非法' })
+        return
+      }
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-      writeFileSync(file, JSON.stringify({ sessionId: body.sessionId ?? null }, null, 2), 'utf-8')
+      const tmp = tmpPathFor(file)
+      writeFileSync(tmp, JSON.stringify({ sessionId: body.sessionId ?? null }, null, 2), 'utf-8')
+      renameSync(tmp, file)
       res.json({ ok: true })
     } catch (err) {
       res.status(500).json({ error: safeClientError(err) })
@@ -681,12 +816,13 @@ export function createGateway(config: GatewayConfig = {}) {
     }
     const relPath = (req.query.path as string) || '.'
 
-    // 安全检查：禁止 .. 跳出 cwd
-    const absPath = resolve(cwd, relPath)
-    if (!absPath.startsWith(resolve(cwd))) {
-      res.status(403).json({ error: '禁止访问 cwd 之外的路径' })
+    // 安全检查：禁止 .. 跳出 cwd / 软链逃逸 / 敏感文件
+    const pathSafety = resolveSafeToolPath(relPath, cwd)
+    if (!pathSafety.safe) {
+      res.status(403).json({ error: pathSafety.reason })
       return
     }
+    const absPath = pathSafety.path
 
     try {
       const entries = readdirSync(absPath).map(name => {
@@ -726,11 +862,12 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
 
-    const absPath = resolve(cwd, relPath)
-    if (!absPath.startsWith(resolve(cwd))) {
-      res.status(403).json({ error: '禁止访问 cwd 之外的路径' })
+    const pathSafety = resolveSafeToolPath(relPath, cwd)
+    if (!pathSafety.safe) {
+      res.status(403).json({ error: pathSafety.reason })
       return
     }
+    const absPath = pathSafety.path
 
     try {
       const stat = statSync(absPath)
@@ -768,11 +905,12 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
 
-    const absPath = resolve(cwd, relPath)
-    if (!absPath.startsWith(resolve(cwd))) {
-      res.status(403).json({ error: '禁止访问 cwd 之外的路径' })
+    const pathSafety = resolveSafeToolPath(relPath, cwd)
+    if (!pathSafety.safe) {
+      res.status(403).json({ error: pathSafety.reason })
       return
     }
+    const absPath = pathSafety.path
 
     try {
       const stat = statSync(absPath)
@@ -788,20 +926,16 @@ export function createGateway(config: GatewayConfig = {}) {
       const ext = extname(absPath).toLowerCase()
 
       if (ext === '.docx') {
-        const result = await mammoth.convertToHtml({ path: absPath })
-        res.json({ type: 'html', html: sanitizeHtml(result.value) })
+        // 以纯文本返回，避免将不可信 HTML 交给前端渲染
+        const result = await mammoth.extractRawText({ path: absPath })
+        res.json({ type: 'text', text: result.value })
         return
       }
 
       if (ext === '.doc') {
-        // .doc 是旧版二进制格式，mammoth 支持有限，尝试提取纯文本
+        // .doc 是旧版二进制格式，mammoth 支持有限，直接提取纯文本
         const result = await mammoth.extractRawText({ path: absPath })
-        // 将纯文本转为简单 HTML（保留换行）
-        const html = result.value
-          .split('\n')
-          .map(line => line.trim() ? `<p>${line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>` : '<br>')
-          .join('')
-        res.json({ type: 'html', html })
+        res.json({ type: 'text', text: result.value })
         return
       }
 
@@ -848,11 +982,12 @@ export function createGateway(config: GatewayConfig = {}) {
         return
       }
 
-      const absPath = resolve(cwd, body.path)
-      if (!absPath.startsWith(resolve(cwd))) {
-        res.status(403).json({ error: '禁止写入 cwd 之外的路径' })
+      const pathSafety = resolveSafeToolPath(body.path, cwd, { write: true })
+      if (!pathSafety.safe) {
+        res.status(403).json({ error: pathSafety.reason })
         return
       }
+      const absPath = pathSafety.path
 
       mkdirSync(resolve(absPath, '..'), { recursive: true })
       writeFileSync(absPath, body.content, 'utf-8')
@@ -880,9 +1015,9 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
 
-    const absPath = resolve(cwd, relPath)
-    if (!absPath.startsWith(resolve(cwd))) {
-      res.status(403).json({ error: '禁止访问 cwd 之外的路径' })
+    const pathSafety = resolveSafeToolPath(relPath, cwd)
+    if (!pathSafety.safe) {
+      res.status(403).json({ error: pathSafety.reason })
       return
     }
 
@@ -900,6 +1035,10 @@ export function createGateway(config: GatewayConfig = {}) {
   // data 为 base64 编码的文件内容
   app.post('/sessions/:id/upload', (req, res) => {
     const sessionId = req.params.id
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({ error: '非法会话 ID' })
+      return
+    }
     const sessionDir = join(getConfigDir(), 'sessions', sessionId)
 
     // 确保 session 目录存在（新建会话可能还没有 session 目录）
@@ -1055,6 +1194,15 @@ export function createGateway(config: GatewayConfig = {}) {
         startDate?: string
         endDate?: string
         sessionId?: string
+        timezone?: string
+      }
+      if (!body || typeof body.expression !== 'string' || typeof body.description !== 'string' || typeof body.task !== 'string') {
+        res.status(400).json({ error: 'expression/description/task 必须为字符串' })
+        return
+      }
+      if (body.sessionId && (!isValidSessionId(body.sessionId) || !manager.getSession(body.sessionId))) {
+        res.status(400).json({ error: 'sessionId 非法或会话不存在' })
+        return
       }
       if (!body.expression || !body.description || !body.task) {
         res.status(400).json({ error: '缺少必填字段：expression、description、task' })
@@ -1081,13 +1229,21 @@ export function createGateway(config: GatewayConfig = {}) {
         return
       }
 
-      // 计算下次执行时间（使用 ScheduleCronTool 的完整解析器）
+      // 计算下次执行时间（使用 ScheduleCronTool 的完整解析器，支持时区）
       let nextRunAt: number | undefined
       try {
-        const { parseCronNextRun } = await import('../tools/ScheduleCronTool.js')
-        nextRunAt = parseCronNextRun(body.expression)
+        const { computeNextRun, isValidTimezone } = await import('../tools/ScheduleCronTool.js')
+        if (body.timezone !== undefined && !isValidTimezone(body.timezone)) {
+          res.status(400).json({ error: `无效的时区: ${body.timezone}` })
+          return
+        }
+        nextRunAt = computeNextRun(body.expression, body.timezone)
       } catch {
         nextRunAt = undefined
+      }
+      if (nextRunAt === undefined) {
+        res.status(400).json({ error: `无效的 cron 表达式: ${body.expression}` })
+        return
       }
 
       // 判断是否为周期性表达式
@@ -1108,6 +1264,7 @@ export function createGateway(config: GatewayConfig = {}) {
         ...(body.startDate ? { startDate: body.startDate } : {}),
         ...(body.endDate ? { endDate: body.endDate } : {}),
         ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+        ...(body.timezone ? { timezone: body.timezone } : {}),
       }
 
       crons.push(job)
@@ -1136,7 +1293,7 @@ export function createGateway(config: GatewayConfig = {}) {
     }
     try {
       const raw = JSON.parse(readFileSync(mcpFile, 'utf-8'))
-      res.json(raw)
+      res.json(redactMcpConfig(raw))
     } catch {
       res.json({ mcpServers: {} })
     }
@@ -1330,7 +1487,7 @@ export function createGateway(config: GatewayConfig = {}) {
 
       mkdirSync(agentDir, { recursive: true })
       const { renameSync: rs } = await import('fs')
-      const tmpPath = disabledPath + '.tmp'
+      const tmpPath = tmpPathFor(disabledPath)
       writeFileSync(tmpPath, JSON.stringify(disabled, null, 2), 'utf-8')
       rs(tmpPath, disabledPath)
       res.json({ ok: true, enabled })
@@ -1793,7 +1950,7 @@ export function createGateway(config: GatewayConfig = {}) {
     }
   })
 
-  // GET /api/config-file — 读取 config.yaml 原始内容
+  // GET /api/config-file — 读取 config.yaml（脱敏后内容，密钥字段替换为 ***）
   app.get('/api/config-file', (_req, res) => {
     const configFile = join(getConfigDir(), 'config.yaml')
     if (!existsSync(configFile)) {
@@ -1801,14 +1958,15 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
     try {
-      const content = readFileSync(configFile, 'utf-8')
+      const raw = parseYaml(readFileSync(configFile, 'utf-8'))
+      const content = toYamlString(redactConfigDeep(raw))
       res.json({ content, path: configFile })
     } catch (err) {
       res.status(500).json({ error: safeClientError(err) })
     }
   })
 
-  // PUT /api/config-file — 保存 config.yaml 原始内容
+  // PUT /api/config-file — 保存 config.yaml（*** 占位符自动回填为磁盘原值，含 ${ENV} 引用）
   app.put('/api/config-file', async (req, res) => {
     const configFile = join(getConfigDir(), 'config.yaml')
     try {
@@ -1817,10 +1975,20 @@ export function createGateway(config: GatewayConfig = {}) {
         res.status(400).json({ error: '缺少 content 字段' })
         return
       }
-      // 验证 YAML 格式
-      parseYaml(content)
-      const tmp = configFile + '.tmp'
-      writeFileSync(tmp, content, 'utf-8')
+      // 验证并规范化提交的 YAML
+      const submitted = parseYaml(content)
+      if (!submitted || typeof submitted !== 'object' || Array.isArray(submitted)) {
+        res.status(400).json({ error: 'config.yaml 顶层必须是键值映射' })
+        return
+      }
+      // *** 占位符回填：用磁盘原值替换，避免脱敏往返破坏密钥/密钥引用
+      let existing: unknown = {}
+      if (existsSync(configFile)) {
+        try { existing = parseYaml(readFileSync(configFile, 'utf-8')) } catch { /* 损坏时按空处理 */ }
+      }
+      const restored = restoreRedacted(submitted, existing)
+      const tmp = tmpPathFor(configFile)
+      writeFileSync(tmp, toYamlString(restored), 'utf-8')
       renameSync(tmp, configFile)
       // 清除配置缓存，下次读取时重新加载
       const { _resetConfigCache } = await import('../core/Config.js')
@@ -1828,7 +1996,7 @@ export function createGateway(config: GatewayConfig = {}) {
       log.info('config.yaml 已通过 Web 界面更新')
       res.json({ ok: true })
     } catch (err) {
-      res.status(500).json({ error: safeClientError(err) })
+      res.status(400).json({ error: safeClientError(err) })
     }
   })
 
@@ -1854,6 +2022,17 @@ export function createGateway(config: GatewayConfig = {}) {
       return
     }
     const sessionId = match[1]
+
+    // WebSocket 升级也受速率限制，避免会话 ID 猜测/连接洪泛
+    const wsIp = req.socket.remoteAddress ?? 'unknown'
+    if (!rateLimiter.check(wsIp)) {
+      ws.close(1013, '请求过于频繁')
+      return
+    }
+    if (!isValidSessionId(sessionId)) {
+      ws.close(1008, '非法会话 ID')
+      return
+    }
 
     // WebSocket 鉴权（优先 Sec-WebSocket-Protocol，兼容 URL query 参数）
     if (hasUsers || hasStaticToken) {

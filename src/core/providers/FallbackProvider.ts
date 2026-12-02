@@ -3,7 +3,7 @@
 // 记住当前位置，下次调用直接从上次成功的模型开始（进程内存级，不跨进程持久化）
 import type { ToolDef } from '../Tool.js'
 import type { ChatMessage, LLMProvider, ModelType, StreamChunk } from './types.js'
-import { LlmError } from '../LlmError.js'
+import { LlmError, sanitizeErrorForLog } from '../LlmError.js'
 import { logger, modelLog } from '../logger.js'
 
 export interface FallbackStatusEvent {
@@ -187,7 +187,7 @@ export class FallbackProvider implements LLMProvider {
       }
     }
 
-    const errMsg = lastErr instanceof LlmError ? lastErr.message : String(lastErr)
+    const errMsg = lastErr instanceof LlmError ? lastErr.message : sanitizeErrorForLog(lastErr)
     const errCode = lastErr instanceof LlmError ? lastErr.code : lastErrCode || 'unknown'
     log.error('所有模型均失败', { code: errCode, error: errMsg })
     throw lastErr instanceof LlmError ? lastErr : new LlmError('unknown', `所有模型均失败: ${errMsg}`, false, undefined, lastErr)

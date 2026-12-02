@@ -11,9 +11,14 @@ export type PermissionResult =
   | { granted: true }
   | { granted: false; reason: string }
 
-// 工具执行上下文，包含日志回调
+// 工具执行上下文，包含日志回调与中止信号
 export interface ToolContext {
   onLog?: (line: string) => void
+  /**
+   * 当前任务的 abort 信号。长任务工具（如阻塞式子智能体）应监听它，
+   * 在任务被中止时停止内部工作，而不是让副作用与费用在后台继续。
+   */
+  signal?: AbortSignal
 }
 
 // 工具能力声明 —— 描述工具的运行时需求和特征

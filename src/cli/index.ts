@@ -66,6 +66,7 @@ async function main() {
     .option('--api-key <key>', 'API Key')
     .option('--base-url <url>', '自定义 API 端点')
     .option('--craft', '自主执行模式')
+    .option('--auto-approve', '非交互模式下自动批准所有工具调用（危险）')
     .option('--cwd <dir>', '设置工作目录')
     .option('--max-chars <n>', '输出字符上限')
     .action(async (message, opts) => {
@@ -105,6 +106,102 @@ async function main() {
       await runDoctorCommand()
     })
 
+  // ── usage 子命令 ────────────────────────────────────────────
+  program
+    .command('usage')
+    .description('查看请求用量、费用与最近请求')
+    .option('-n, --limit <n>', '显示最近 n 条记录', '10')
+    .option('--json', '以 JSON 输出')
+    .action(async (opts) => {
+      const { runUsageCommand } = await import('./commands/usage.js')
+      const parsed = parseInt(opts.limit, 10)
+      await runUsageCommand({
+        limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 10,
+        json: opts.json === true,
+      })
+    })
+
+  // ── trajectory 子命令 ──────────────────────────────────────
+  program
+    .command('trajectory')
+    .description('导出会话轨迹（默认最近会话）')
+    .option('--session <id>', '指定会话 ID')
+    .option('-n, --limit <n>', '显示最近 n 个事件', '20')
+    .option('--json', '以 JSON 输出')
+    .action(async (opts) => {
+      const { runTrajectoryCommand } = await import('./commands/trajectory.js')
+      const parsed = parseInt(opts.limit, 10)
+      await runTrajectoryCommand({
+        sessionId: opts.session,
+        limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 20,
+        json: opts.json === true,
+      })
+    })
+
+  // ── learning 子命令 ────────────────────────────────────────
+  program
+    .command('learning')
+    .description('查看经验记录、评分与失败分类')
+    .option('-n, --limit <n>', '显示最近 n 条记录', '10')
+    .option('--json', '以 JSON 输出')
+    .action(async (opts) => {
+      const { runLearningCommand } = await import('./commands/learning.js')
+      const parsed = parseInt(opts.limit, 10)
+      await runLearningCommand({
+        limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 10,
+        json: opts.json === true,
+      })
+    })
+
+  // ── goals 子命令 ────────────────────────────────────────────
+  program
+    .command('goals [action]')
+    .description('管理持续目标：list（默认）| create | complete | abandon')
+    .option('--id <id>', '目标 ID（complete/abandon 使用）')
+    .option('--description <text>', '目标描述（create 使用）')
+    .option('--session <id>', '绑定会话 ID（缺省为全局目标）')
+    .option('--max-rounds <n>', '最大回合数（默认 10）')
+    .option('--max-budget <usd>', '最大累计费用（USD，0 表示不限）')
+    .action(async (action, opts) => {
+      const { runGoalsCommand } = await import('./commands/goals.js')
+      const parsedRounds = parseInt(opts.maxRounds ?? '', 10)
+      const parsedBudget = parseFloat(opts.maxBudget ?? '')
+      await runGoalsCommand({
+        action: ['list', 'create', 'complete', 'abandon'].includes(action) ? action : 'list',
+        id: opts.id,
+        description: opts.description,
+        session: opts.session,
+        maxRounds: Number.isFinite(parsedRounds) ? parsedRounds : undefined,
+        maxBudgetUsd: Number.isFinite(parsedBudget) ? parsedBudget : undefined,
+      })
+    })
+
+  // ── fork / undo 子命令 ──────────────────────────────────────
+  program
+    .command('fork <sessionId>')
+    .description('从既有会话派生新会话（原会话不动）')
+    .option('--new <id>', '指定新会话 ID（缺省自动生成）')
+    .action(async (sessionId, opts) => {
+      const { runForkCommand } = await import('./commands/lineage.js')
+      await runForkCommand(sessionId, { newSessionId: opts.new })
+    })
+
+  program
+    .command('undo <sessionId>')
+    .description('把会话历史回退到前 N 条消息（原事件保留，可回放）')
+    .requiredOption('--keep <n>', '保留的消息条数')
+    .action(async (sessionId, opts) => {
+      const { runUndoCommand, assertSessionId } = await import('./commands/lineage.js')
+      assertSessionId(sessionId)
+      const keep = parseInt(opts.keep, 10)
+      if (!Number.isFinite(keep) || keep < 0) {
+        console.error('--keep 必须是非负整数')
+        process.exitCode = 1
+        return
+      }
+      await runUndoCommand(sessionId, keep)
+    })
+
   // ── 主命令（无子命令时的默认行为）─────────────────────────────
   program
     .option('-m, --model <model>', '模型名称')
@@ -113,6 +210,7 @@ async function main() {
     .option('--base-url <url>', '自定义 API 端点')
     .option('--craft', '自主执行模式')
     .option('--plan', '计划模式')
+    .option('--auto-approve', '非交互模式下自动批准所有工具调用（危险）')
     .option('--resume <sessionId>', '恢复之前的会话')
     .option('--list-sessions', '列出最近的会话')
     .option('--new-session', '强制创建新会话')
@@ -147,6 +245,8 @@ async function main() {
           port: opts.gatewayPort ?? String(config.gateway?.port ?? 3282),
           host: opts.gatewayHost ?? config.gateway?.host ?? '127.0.0.1',
           token: opts.gatewayToken ?? config.gateway?.token,
+          users: config.gateway?.users,
+          allowPlaintextPasswords: config.gateway?.allowPlaintextPasswords,
         })
         return
       }

@@ -20,9 +20,12 @@ import { AgentPool } from '../core/coordinator/AgentPool.js'
 import { runWithCwd, getGlobalCwd } from '../core/cwd.js'
 import { getCurrentSessionId, runWithSession } from '../core/sessionContext.js'
 import { resolveProfile, resolveSystemPrompt } from '../core/coordinator/ProfileLoader.js'
+import { createAgentProvider } from '../core/providers/agent-provider.js'
 import type { AgentProfile } from '../core/Config.js'
 import { loadConfig } from '../core/Config.js'
 import { getFileLeaseManager } from '../core/FileLeaseManager.js'
+import { validateOutputSchema } from '../runtime/agents/output-schema.js'
+import { getAgentScope, runWithRuntimeScope, type AgentRole } from '../runtime/scope.js'
 
 // 懒加载记忆系统
 async function getMemoryContext(sessionId?: string): Promise<string> {
@@ -60,10 +63,31 @@ const SUB_AGENT_SYSTEM_PROMPT = `你是一个专注的子智能体，负责完�
 const SUB_AGENT_DENY_LIST = new Set([
   'ask_user', 'decision',
   'agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list',
-  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list',
+  'team_create', 'team_join', 'team_leave', 'team_wait', 'team_list', 'team_spawn',
   'receive_message', 'send_message',
   'schedule_cron',
 ])
+
+/** 白名单只做收窄，子 Agent 黑名单始终生效 */
+export function filterSubAgentTools(
+  allTools: ToolDef[],
+  opts: {
+    allowedTools?: string[]
+    profileAllowedTools?: string[]
+    deniedTools: Set<string>
+  },
+): ToolDef[] {
+  const allowed = opts.allowedTools ? new Set(opts.allowedTools) : null
+  const profileAllowed = opts.profileAllowedTools ? new Set(opts.profileAllowedTools) : null
+  return allTools.filter(t => {
+    if (allowed) {
+      if (!allowed.has(t.name)) return false
+    } else if (profileAllowed && !profileAllowed.has(t.name)) {
+      return false
+    }
+    return !opts.deniedTools.has(t.name)
+  })
+}
 
 // ── 共享辅助 ──────────────────────────────────────────────────────────────
 
@@ -97,6 +121,9 @@ const agentSchema = z.object({
   isolated: z.boolean().optional().describe(
     '是否使用独立的临时工作目录（worktree 隔离），默认 false。并行任务建议设为 true 避免互相干扰'
   ),
+  output_schema: z.record(z.unknown()).optional().describe(
+    '可选输出契约（JSON Schema 子集）。子智能体结果必须为匹配该 schema 的 JSON；校验失败保留原文并标注'
+  ),
 })
 
 export function createAgentTool(): ToolDef<typeof agentSchema> {
@@ -111,13 +138,26 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
     capabilities: { parallelSafe: false },
 
     describe(input) {
-      return `子智能体: ${input.description}`
+      return `子智能体: ${input.description}（将以自主模式运行：批准后子智能体的写操作/命令执行无需再次确认）`
     },
 
-    async execute(input) {
+    async execute(input, ctx) {
       const sessionId = getCurrentSessionId()
       const mgr = getManager()
       if (!mgr) return { type: 'error', message: '子智能体无法启动：TeamManager 未初始化' }
+
+      // 父任务中止时同步中止子引擎：不传播的话，工具调用在引擎层已被 race 判定
+      // abort，但子引擎循环会在后台继续跑完——副作用与费用照常发生
+      const abortSignal = ctx?.signal
+      const boundEngines: Array<{ abort: () => void }> = []
+      const onAbort = () => { for (const e of boundEngines) e.abort() }
+      if (abortSignal) {
+        if (abortSignal.aborted) onAbort()
+        else abortSignal.addEventListener('abort', onAbort, { once: true })
+      }
+      const cleanupAbort = () => {
+        if (abortSignal) abortSignal.removeEventListener('abort', onAbort)
+      }
 
       // ask 模式下需要用户确认才能启动子智能体
       const parentPermissions = mgr.getPermissions?.()
@@ -156,45 +196,78 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
 
       const allTools = mgr.getBaseTools()
       const config = loadConfig()
+      const parentDepth = getAgentScope()?.depth ?? 0
+      const depth = parentDepth + 1
+      const maxSpawnDepth = config.multiAgent?.maxSpawnDepth ?? 2
+      const allowRecursive = config.multiAgent?.allowRecursiveAgent === true
+      const role: AgentRole = (profile?.role === 'orchestrator' || profile?.metadata?.role === 'orchestrator')
+        && allowRecursive
+        && depth < maxSpawnDepth
+        ? 'orchestrator'
+        : 'leaf'
+
       // 合并用户配置的 denyList 和子智能体专用黑名单
       const userDenied = new Set(config.toolPermissions?.defaultDenyList ?? ['todo_write', 'todo_update', 'todo_append', 'todo_reset'])
       const deniedTools = new Set([...userDenied, ...SUB_AGENT_DENY_LIST])
-      const tools = input.allowed_tools
-        ? allTools.filter(t => input.allowed_tools!.includes(t.name))
-        : profile?.allowedTools
-          ? allTools.filter(t => profile.allowedTools!.includes(t.name) && !SUB_AGENT_DENY_LIST.has(t.name))
-          : allTools.filter(t => !deniedTools.has(t.name))
+      if (role === 'orchestrator') {
+        for (const name of ['agent', 'agent_spawn', 'agent_wait', 'agent_cancel', 'agent_list']) {
+          deniedTools.delete(name)
+        }
+      }
+      const tools = filterSubAgentTools(allTools, {
+        allowedTools: input.allowed_tools,
+        profileAllowedTools: profile?.allowedTools,
+        deniedTools,
+      })
 
       const maxTurns = profile?.maxTurns ?? 30
       const permissions = new PermissionManager('craft', async () => true)
       const subRegistry = new ToolRegistry().registerAll(tools)
+      // profile 指定了 model/provider/apiKey/baseUrl 时构建独立 Provider（与 AgentPool 路径一致），
+      // 创建失败自动回退父 Provider；否则直接复用，避免重复连接
+      const subProvider = createAgentProvider(profile, mgr.getProvider(), loadConfig())
       const subEngine = new QueryEngine({
-        provider: mgr.getProvider(),
+        provider: subProvider,
         systemPrompt: [systemPrompt],
         registry: subRegistry,
         permissions,
         maxTurns,
         subagent: true,
       })
+      boundEngines.push(subEngine)
 
       let result = ''
       let hasError = false
+      let subSessionId: string | null = null
       const worktreeDir: string | null = useIsolated ? subCwd : null
 
       try {
         const { randomBytes } = await import('crypto')
-        const subSessionId = `ephemeral-${input.profile ?? 'sub'}-${Date.now()}-${randomBytes(4).toString('hex')}`
-        await runWithCwd(subCwd, () =>
-          runWithSession(subSessionId, async () => {
-            for await (const event of subEngine.run(input.prompt)) {
-              if (event.type === 'text_delta') result += event.delta
-              else if (event.type === 'error') { hasError = true; result += `\n错误: ${event.message}` }
-            }
-          })
+        const newSubSessionId = `ephemeral-${input.profile ?? 'sub'}-${Date.now()}-${randomBytes(4).toString('hex')}`
+        subSessionId = newSubSessionId
+        await runWithRuntimeScope({
+          agent: {
+            agentId: newSubSessionId,
+            name: input.description,
+            role,
+            depth,
+            parentSessionId: sessionId,
+          },
+        }, () =>
+          runWithCwd(subCwd, () =>
+            runWithSession(newSubSessionId, async () => {
+              for await (const event of subEngine.run(input.prompt)) {
+                if (event.type === 'text_delta') result += event.delta
+                else if (event.type === 'error') { hasError = true; result += `\n错误: ${event.message}` }
+              }
+            })
+          )
         )
       } catch (err) {
         return { type: 'error', message: `子智能体执行失败: ${String(err)}` }
       } finally {
+        cleanupAbort()
+        if (subSessionId) getFileLeaseManager().releaseAll(subSessionId)
         if (useIsolated && worktreeDir && existsSync(worktreeDir)) {
           try { rmSync(worktreeDir, { recursive: true, force: true }) } catch { /* 忽略 */ }
         }
@@ -202,7 +275,15 @@ export function createAgentTool(): ToolDef<typeof agentSchema> {
 
       const costSummary = subEngine.costs.getSummary()
       const worktreeNote = useIsolated ? `\n[隔离工作目录: ${worktreeDir}（已清理）]` : ''
-      const output = `${result}\n\n[子智能体用量: ${costSummary}]${worktreeNote}`
+      const schemaNote = input.output_schema
+        ? (() => {
+            const validation = validateOutputSchema(input.output_schema, result)
+            return validation.valid
+              ? '\n[schema 校验通过]'
+              : `\n[schema 校验失败: ${validation.errors.slice(0, 3).join('; ')}]`
+          })()
+        : ''
+      const output = `${result}\n\n[子智能体用量: ${costSummary}]${worktreeNote}${schemaNote}`
       return hasError ? { type: 'error', message: output } : { type: 'success', output }
     },
   }
@@ -216,6 +297,7 @@ const spawnSchema = z.object({
   profile: z.string().optional().describe('预定义的智能体角色名称'),
   allowed_tools: z.array(z.string()).optional().describe('允许使用的工具列表'),
   isolated: z.boolean().optional().describe('是否使用独立临时工作目录（并行任务建议设为 true）'),
+  output_schema: z.record(z.unknown()).optional().describe('可选输出契约（JSON Schema 子集），结果按 schema 校验'),
 })
 
 export function createAgentSpawnTool(): ToolDef<typeof spawnSchema> {
@@ -231,7 +313,7 @@ export function createAgentSpawnTool(): ToolDef<typeof spawnSchema> {
     capabilities: { parallelSafe: false },
 
     describe(input) {
-      return `启动子智能体: ${input.description}`
+      return `启动子智能体: ${input.description}（将以自主模式运行：批准后子智能体的写操作/命令执行无需再次确认）`
     },
 
     async execute(input) {
@@ -268,11 +350,13 @@ export function createAgentSpawnTool(): ToolDef<typeof spawnSchema> {
         input.allowed_tools,           // allowedTools
         sessionId ?? undefined,        // parentSessionId
         profile,                       // profile
+        { outputSchema: input.output_schema, notifyParent: true },
       )
 
+      const schemaHint = input.output_schema ? '\n输出需符合 schema；完成时父会话会收到通知。' : '\n完成时父会话会收到通知。'
       return {
         type: 'success',
-        output: `子智能体已启动\n任务 ID: ${taskId}\n描述: ${input.description}\n\n使用 agent_wait(task_id='${taskId}') 获取结果。可同时 spawn 多个任务。`,
+        output: `子智能体已启动\n任务 ID: ${taskId}\n描述: ${input.description}\n\n使用 agent_wait(task_id='${taskId}') 获取结果。可同时 spawn 多个任务。${schemaHint}`,
       }
     },
   }
@@ -307,7 +391,12 @@ export function createAgentWaitTool(): ToolDef<typeof waitSchema> {
 
         if (task.status === 'completed') {
           getFileLeaseManager().releaseAll(input.task_id)
-          return { type: 'success', output: `[任务完成] ${task.description}\n\n${task.result ?? '(无结果)'}` }
+          const schemaNote = task.schemaValid === undefined
+            ? ''
+            : task.schemaValid
+              ? '\n[schema 校验通过]'
+              : `\n[schema 校验失败: ${(task.schemaErrors ?? []).slice(0, 3).join('; ')}]`
+          return { type: 'success', output: `[任务完成] ${task.description}\n\n${task.result ?? '(无结果)'}${schemaNote}` }
         }
         if (task.status === 'failed') {
           getFileLeaseManager().releaseAll(input.task_id)

@@ -6,6 +6,7 @@ import type { ToolDef } from '../core/Tool.js'
 import { getConfigDir } from '../core/Config.js'
 import { auditLog } from '../core/audit.js'
 import { getCurrentSessionId } from '../core/sessionContext.js'
+import { isValidSessionId } from '../core/SessionStore.js'
 import { invalidateFileCache } from './FileReadTool.js'
 
 // ─── 数据类型定义 ────────────────────────────────────────────────────────────
@@ -66,7 +67,7 @@ function triggerTodosUpdated(): void {
  */
 function getTodoFile(): string {
   const sessionId = getCurrentSessionId()
-  if (sessionId) {
+  if (sessionId && isValidSessionId(sessionId)) {
     return join(getConfigDir(), 'sessions', sessionId, 'tasks', 'todos.json')
   }
   return join(getConfigDir(), 'tasks', 'todos.json')

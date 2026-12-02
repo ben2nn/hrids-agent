@@ -66,6 +66,7 @@ function loadProfileFromMarkdown(filePath: string, defaults?: Partial<AgentProfi
       maxBudgetUsd: (frontmatter.maxBudgetUsd as number) ?? defaults?.maxBudgetUsd,
       isolated: (frontmatter.isolated as boolean) ?? defaults?.isolated,
       autoSelectable: (frontmatter.autoSelectable as boolean) ?? defaults?.autoSelectable ?? true,
+      role: normalizeRole((frontmatter.role as string) ?? defaults?.role),
       metadata: (frontmatter.metadata as Record<string, string>) ?? defaults?.metadata,
     }
     return profile
@@ -97,6 +98,7 @@ function loadProfileFromYaml(filePath: string): AgentProfile | null {
       maxBudgetUsd: raw.maxBudgetUsd,
       isolated: raw.isolated,
       autoSelectable: raw.autoSelectable ?? true,
+      role: normalizeRole(raw.role),
       metadata: raw.metadata,
     }
     return profile
@@ -273,6 +275,13 @@ export function resolveSystemPrompt(profile: AgentProfile): string {
 
   // 回退到内联 systemPrompt
   return profile.systemPrompt ?? ''
+}
+
+/**
+ * 规范化 profile 角色字段。
+ */
+function normalizeRole(value: unknown): AgentProfile['role'] | undefined {
+  return value === 'main' || value === 'leaf' || value === 'orchestrator' ? value : undefined
 }
 
 /**

@@ -158,7 +158,29 @@ function normalizeSearxngEndpoint(raw: string): string {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error(`SearXNG 地址必须是 http/https 协议，当前: ${url.protocol}`)
   }
+  const policy = getDecider().decide(url.origin)
+  if (policy.decision === 'deny') {
+    throw new Error(`SearXNG 地址被网络策略拒绝: ${policy.reason ?? 'denied'}`)
+  }
   return url.origin
+}
+
+/** 手动跟随重定向，每一跳都重新检查网络策略（防止 SSRF） */
+async function fetchWithPolicy(url: string, init: RequestInit): Promise<Response> {
+  let current = url
+  for (let hop = 0; hop < 3; hop++) {
+    const resp = await fetch(current, { ...init, redirect: 'manual' })
+    if (![301, 302, 303, 307, 308].includes(resp.status)) return resp
+    const location = resp.headers.get('location')
+    if (!location) return resp
+    const next = new URL(location, current).toString()
+    const decision = getDecider().decide(next)
+    if (decision.decision === 'deny') {
+      throw new Error(`重定向目标被网络策略拒绝: ${decision.reason ?? next}`)
+    }
+    current = next
+  }
+  throw new Error('SearXNG 重定向次数过多')
 }
 
 async function searchSearxng(query: string, topK: number, endpoint: string): Promise<SearchResult[]> {
@@ -166,7 +188,7 @@ async function searchSearxng(query: string, topK: number, endpoint: string): Pro
   const url = `${baseUrl}/search?format=html&q=${encodeURIComponent(query)}`
   let resp: Response
   try {
-    resp = await fetch(url, {
+    resp = await fetchWithPolicy(url, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' },
       signal: AbortSignal.timeout(20000),
     })

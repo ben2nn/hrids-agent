@@ -68,16 +68,45 @@ function getSessionClients(sessionId: string): Map<string, PooledClient> {
   return map
 }
 
+/** 只向 MCP 子进程传递运行所需的基础环境变量，避免泄露 API Key 等敏感配置 */
+const MCP_ENV_ALLOWLIST = [
+  'PATH', 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR',
+  'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT',
+  'SHELL', 'LANG', 'LC_ALL', 'APPDATA', 'LOCALAPPDATA',
+]
+
+function buildMcpEnv(extra?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const key of MCP_ENV_ALLOWLIST) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  return { ...env, ...extra }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms)
+    promise.then(
+      value => { clearTimeout(timer); resolve(value) },
+      err => { clearTimeout(timer); reject(err) },
+    )
+  })
+}
+
 /** 创建新连接并封装为 PooledClient */
 async function createPooledClient(config: McpServerConfig): Promise<PooledClient> {
+  if (!config.command || /[\r\n]/.test(config.command)) {
+    throw new Error(`MCP 服务器 ${config.name} 的 command 非法`)
+  }
   const transport = new StdioClientTransport({
     command: config.command,
     args: config.args ?? [],
-    env: { ...process.env, ...config.env } as Record<string, string>,
+    env: buildMcpEnv(config.env),
   })
 
   const client = new Client({ name: 'hrids-agent', version: '0.1.0' })
-  await client.connect(transport)
+  await withTimeout(client.connect(transport), 30_000, `MCP 连接 ${config.name}`)
   return {
     client,
     config,
@@ -132,7 +161,11 @@ export async function loadMcpTools(configs: McpServerConfig[], sessionId?: strin
   for (const config of configs) {
     try {
       const client = await getOrConnectClient(config, sid)
-      const { tools: mcpTools } = await client.listTools()
+      const { tools: mcpTools } = await withTimeout(
+        client.listTools(),
+        30_000,
+        `MCP listTools ${config.name}`,
+      )
 
       for (const mcpTool of mcpTools) {
         const toolName = `mcp__${config.name}__${mcpTool.name}`
@@ -152,10 +185,14 @@ export async function loadMcpTools(configs: McpServerConfig[], sessionId?: strin
           async execute(input) {
             try {
               const c = await getOrConnectClient(config, sid)
-              const result = await c.callTool({
-                name: mcpTool.name,
-                arguments: input as Record<string, unknown>,
-              })
+              const result = await withTimeout(
+                c.callTool({
+                  name: mcpTool.name,
+                  arguments: input as Record<string, unknown>,
+                }),
+                60_000,
+                `MCP 工具 ${config.name}/${mcpTool.name}`,
+              )
 
               const content = result.content
               if (Array.isArray(content)) {

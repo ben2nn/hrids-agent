@@ -37,12 +37,13 @@ const isWin = process.platform === 'win32'
 const inputSchema = z.object({
   command: z.string().describe('要执行的 shell 命令'),
   timeout: z.number().optional().describe(
-    '超时时间（毫秒），默认 120000（2分钟）。' +
+    '命令进程超时时间（毫秒），默认 120000（2分钟）。' +
     '长时间任务请主动设置更大的值：\n' +
     '  - npm install / pip install 等依赖安装：600000（10分钟）\n' +
     '  - cargo build / tsc / webpack 等编译：1800000（30分钟）\n' +
     '  - 大文件下载 / 爬虫任务：3600000（60分钟）\n' +
-    '  - 不确定时宁可设大，超时会强制终止进程',
+    '  - 不确定时宁可设大，超时会强制终止进程\n' +
+    '注意：此超时作用于命令本身；引擎层对单次工具调用的兜底上限为 1 小时（子智能体 5 分钟），超过即整体中断',
   ),
 })
 

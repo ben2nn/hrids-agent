@@ -21,9 +21,10 @@ import type { CommandRegistry } from '../../../core/CommandRegistry.js'
 import type { CommandContext } from '../../../core/CommandRegistry.js'
 import { setCronTriggerCallback } from '../../../tools/ScheduleCronTool.js'
 import type { CronJob } from '../../../tools/ScheduleCronTool.js'
-import { listSessions, loadSessionMessages, generateSessionId, archiveSession, listArchives } from '../../../core/SessionStore.js'
+import { listSessions, loadSessionMessages, generateSessionId, archiveSession, listArchives, isValidSessionId } from '../../../core/SessionStore.js'
 import { projectForDisplay } from '../../../core/projections.js'
 import { getSessionWorkDirPath } from '../../../core/ContextBuilder.js'
+import { initSessionStorage } from '../../../bootstrap/setupSession.js'
 import { setGlobalCwd } from '../../../tools/BashTool.js'
 import { resolveAskUser, getPendingAskUser } from '../../../tools/AskUserTool.js'
 import { loadConfig } from '../../../core/Config.js'
@@ -125,6 +126,7 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
   }, [store])
 
   const cronQueueRef = useRef<CronJob[]>([])
+  const pendingInputsRef = useRef<string[]>([])
   const loadingRef = useRef(false)
   const msgsLengthRef = useRef(0)
 
@@ -268,7 +270,13 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
     setLoading(false)
     loadingRef.current = false
 
-    // 执行完后检查 cron 队列
+    // 执行完后优先处理用户排队输入，再检查 cron 队列
+    const queuedInput = pendingInputsRef.current.shift()
+    if (queuedInput) {
+      void runEngine(queuedInput)
+      return
+    }
+
     const next = cronQueueRef.current.shift()
     if (next) {
       void runEngine(
@@ -361,10 +369,14 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
     listArchives: () => listArchives(sessionIdRef.current),
     newSession: () => {
       const newId = generateSessionId()
-      engine.clearHistory()
+      // 不清理旧会话存储；新会话使用独立目录
+      if (onFirstMessage) onFirstMessage(newId)
+      else {
+        initSessionStorage(engine, newId)
+        engine.setSessionId(newId)
+      }
       setSessionId(newId)
       sessionIdRef.current = newId
-      onFirstMessage?.(newId)
       sessionReadyRef.current = true
       const newWorkDir = getSessionWorkDirPath(newId)
       setGlobalCwd(newWorkDir)
@@ -378,12 +390,18 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
       store.scrollToBottom()
     },
     switchSession: (id: string) => {
+      if (!isValidSessionId(id)) return false
       const messages = loadSessionMessages(id)
       if (!messages) return false
-      engine.store.replaceMessages(messages)
+      // 先切换存储再更新界面；不要先 replaceMessages，
+      // 否则会把目标会话历史写入当前会话的事实源。
+      if (onFirstMessage) onFirstMessage(id)
+      else {
+        initSessionStorage(engine, id)
+        engine.setSessionId(id)
+      }
       setSessionId(id)
       sessionIdRef.current = id
-      onFirstMessage?.(id)
       sessionReadyRef.current = true
 
       // 清空当前消息，载入历史会话内容
@@ -468,7 +486,7 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
 
   const handleSubmit = useCallback(async (value: string) => {
     const text = value.trim()
-    if (!text || loadingRef.current) return
+    if (!text) return
     setInput('')
     store.scrollToBottom()  // 发送消息时恢复自动滚动
     // 保留 SplashScreen，不在提交时隐藏
@@ -482,6 +500,18 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
     if (pending) {
       push({ role: 'user', text })
       resolveAskUser(text)
+      return
+    }
+
+    // 任务执行中：普通输入排队，斜杠命令暂不执行
+    if (loadingRef.current) {
+      if (commands.parse(text)) {
+        push({ role: 'error', text: '任务执行中，命令暂不可用；当前任务完成后再执行。' })
+        return
+      }
+      pendingInputsRef.current.push(text)
+      push({ role: 'user', text })
+      push({ role: 'system', text: `已排队（第 ${pendingInputsRef.current.length} 条）`, color: 'yellow' })
       return
     }
 
@@ -514,7 +544,14 @@ export function App({ engine, commands, sessionId: initialSessionId, onModelChan
       }
 
       recordCommandUse(parsed.name)
-      const result = await cmd.execute(parsed.args, cmdCtx)
+      // 命令执行兜底：/compact 等命令失败（如摘要 LLM 报错）不应让 TUI 卡死
+      let result: import('../../../core/CommandRegistry.js').CommandResult
+      try {
+        result = await cmd.execute(parsed.args, cmdCtx)
+      } catch (err) {
+        push({ role: 'error', text: `命令执行失败: ${err instanceof Error ? err.message : String(err)}` })
+        return
+      }
       if (result.type === 'exit') { exit(); return }
       if (result.type === 'message') { push({ role: 'system', text: result.text }); return }
       if (result.type === 'status') { setStatusBarContent(result.text); return }

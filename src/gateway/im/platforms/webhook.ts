@@ -40,6 +40,8 @@ export class WebhookAdapter extends BasePlatformAdapter {
   private sseClients = new Map<string, SSEClient>()
   /** 等待回复的 Promise resolve 函数（同步模式） */
   private replyWaiters = new Map<string, (text: string) => void>()
+  /** 客户端事件 ID 去重，防止合法请求被无限重放 */
+  private processedIds = new Set<string>()
 
   constructor(config: WebhookConfig) {
     super('webhook', config)
@@ -270,9 +272,18 @@ export class WebhookAdapter extends BasePlatformAdapter {
 
     const text = body.text ?? ''
     const messageType: MessageType = text.startsWith('/') ? 'command' : 'text'
+    const dedupeKey = body.message_id ? `${chatId}:${body.message_id}` : null
+    if (dedupeKey) {
+      if (this.processedIds.has(dedupeKey)) return
+      this.processedIds.add(dedupeKey)
+      if (this.processedIds.size > 2000) {
+        const ids = [...this.processedIds]
+        this.processedIds = new Set(ids.slice(ids.length - 1000))
+      }
+    }
 
     const inbound: InboundMessage = {
-      messageId: `wh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      messageId: dedupeKey ?? `wh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       source,
       messageType,
       text,
@@ -291,6 +302,7 @@ interface MessageBody {
   chat_id?: string
   user_id?: string
   user_name?: string
+  message_id?: string
 }
 
 function readJSON<T>(req: http.IncomingMessage): Promise<T> {

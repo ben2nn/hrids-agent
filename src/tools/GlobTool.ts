@@ -1,11 +1,14 @@
 import { glob } from 'glob'
+import { relative } from 'path'
 import { z } from 'zod'
 import { buildTool } from '../core/Tool.js'
 import { getGlobalCwd } from '../core/cwd.js'
+import { isWithinRoot, resolveSafeToolPath } from '../core/pathSafety.js'
 
 const inputSchema = z.object({
   pattern: z.string().describe('glob 匹配模式，如 src/**/*.ts'),
   cwd: z.string().optional().describe('搜索根目录，默认为当前工作目录'),
+  limit: z.number().int().min(1).max(500).optional().describe('最大返回数量，默认 200'),
 })
 
 export const GlobTool = buildTool({
@@ -33,25 +36,33 @@ export const GlobTool = buildTool({
 
   async execute(input) {
     try {
-      const rootDir = input.cwd ?? getGlobalCwd()
+      const cwd = getGlobalCwd()
+      const rootSafety = resolveSafeToolPath(input.cwd ?? '.', cwd)
+      if (!rootSafety.safe) {
+        return { type: 'error', message: rootSafety.reason }
+      }
+      const rootDir = rootSafety.path
+      const limit = input.limit ?? 200
       const files = await glob(input.pattern, {
         cwd: rootDir,
         nodir: true,
         absolute: true,  // 先用绝对路径做安全检查
+        follow: false,
       })
 
-      // 路径遍历保护：过滤掉逃出 cwd 的结果
-      const { resolve, relative } = await import('path')
-      const resolvedRoot = resolve(rootDir) + (process.platform === 'win32' ? '\\' : '/')
+      // 路径边界 + 敏感路径过滤：软链指向工作区外也会被拒绝
       const safeFiles = files
-        .filter(f => resolve(f).startsWith(resolvedRoot))
+        .filter(f => isWithinRoot(rootDir, f))
+        .filter(f => resolveSafeToolPath(f, rootDir).safe)
+        .slice(0, limit)
         .map(f => relative(rootDir, f).replace(/\\/g, '/'))  // 转回相对路径，统一用 /
 
       if (safeFiles.length === 0) {
         return { type: 'success', output: '未找到匹配的文件' }
       }
 
-      return { type: 'success', output: safeFiles.sort().join('\n') }
+      const suffix = files.length > limit ? `\n…（已截断，最多显示 ${limit} 条）` : ''
+      return { type: 'success', output: safeFiles.sort().join('\n') + suffix }
     } catch (err) {
       return { type: 'error', message: `搜索失败: ${String(err)}` }
     }

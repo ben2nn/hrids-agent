@@ -3,6 +3,7 @@
 import { z } from 'zod'
 import type { ToolDef } from '../core/Tool.js'
 import { buildSkillRegistry, getUserSkillsDir } from '../skills/registry.js'
+import { ensureSkillUsage, readSkillUsage, recordSkillUsage } from '../skills/usage.js'
 import { registerAllBundledSkills, getBundledSkills } from '../skills/index.js'
 import { getGlobalCwd } from '../core/cwd.js'
 import { invalidateFileCache } from './FileReadTool.js'
@@ -62,6 +63,8 @@ skill 是预定义的任务模板，封装了常用工作流的 prompt。
 
     try {
       const prompt = await skill.getPrompt(input.args ?? '')
+      // 记录技能使用（仅文件系统 skill 有目录）
+      if (skill.dir) recordSkillUsage(skill.dir, 'use')
       // 返回 skill 的 prompt 内容，QueryEngine 会将其作为工具结果注入对话
       // LLM 读取后按照 prompt 的步骤执行
       return {
@@ -108,7 +111,13 @@ export const SkillListTool: ToolDef<typeof listSchema> = {
       for (const s of skills) {
         const hint = s.argumentHint ? ` ${s.argumentHint}` : ''
         const when = s.whenToUse ? `\n   适用场景: ${s.whenToUse}` : ''
-        lines.push(`/${s.name}${hint}  [${s.source}]\n   ${s.description}${when}`)
+        // 文件系统 skill 附带用量信息，帮助 agent 判断复用价值
+        const usage = s.dir ? readSkillUsage(s.dir) : null
+        const statusTag = usage && usage.status !== 'active' ? ` · ${usage.status}` : ''
+        const stats = usage
+          ? ` [使用 ${usage.useCount} 次${usage.createdBy === 'agent' ? ' · agent 创建' : ''}${usage.pinned ? ' · 置顶' : ''}${statusTag}]`
+          : ''
+        lines.push(`/${s.name}${hint}  [${s.source}]${stats}\n   ${s.description}${when}`)
       }
     }
 
@@ -125,8 +134,12 @@ export const SkillListTool: ToolDef<typeof listSchema> = {
 import { mkdirSync, writeFileSync, existsSync } from 'fs'
 import { join } from 'path'
 
-const saveSchema = z.object({
-  name: z.string().describe('skill 名称（英文小写，用连字符分隔，如 deploy-check）'),
+/** 将外部字符串安全嵌入 YAML 双引号值 */
+function yamlQuoted(value: string): string {
+  return JSON.stringify(value.replace(/[\r\n]+/g, ' '))
+}
+
+const saveSchema = z.object({  name: z.string().describe('skill 名称（英文小写，用连字符分隔，如 deploy-check）'),
   description: z.string().describe('一句话描述这个 skill 的用途'),
   prompt: z.string().describe('skill 的完整 prompt 内容（Markdown 格式，描述执行步骤和原则）'),
   when_to_use: z.string().optional().describe('适用场景描述，帮助 agent 判断何时调用此 skill'),
@@ -174,13 +187,13 @@ export const SkillSaveTool: ToolDef<typeof saveSchema> = {
     // 构建 SKILL.md 内容
     const frontmatterLines = [
       '---',
-      `description: "${input.description}"`,
+      `description: ${yamlQuoted(input.description)}`,
     ]
     if (input.when_to_use) {
-      frontmatterLines.push(`when-to-use: "${input.when_to_use}"`)
+      frontmatterLines.push(`when-to-use: ${yamlQuoted(input.when_to_use)}`)
     }
     if (input.argument_hint) {
-      frontmatterLines.push(`argument-hint: "${input.argument_hint}"`)
+      frontmatterLines.push(`argument-hint: ${yamlQuoted(input.argument_hint)}`)
     }
     frontmatterLines.push('---')
 
@@ -190,6 +203,12 @@ export const SkillSaveTool: ToolDef<typeof saveSchema> = {
       mkdirSync(skillDir, { recursive: true })
       writeFileSync(skillMdPath, content, 'utf-8')
       invalidateFileCache(skillMdPath)
+      // 首次由 agent 创建 → createdBy=agent；覆盖已有 skill 时保留原创建者
+      ensureSkillUsage(skillDir, {
+        name: input.name,
+        createdBy: isUpdate ? undefined : 'agent',
+      })
+      if (isUpdate) recordSkillUsage(skillDir, 'patch')
     } catch (err) {
       return {
         type: 'error',

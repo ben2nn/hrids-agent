@@ -1,5 +1,5 @@
 // server 子命令 —— 持续从 stdin 读取消息（NDJSON）
-import { saveSessionMeta, extractSessionTitle, generateSessionId, loadSessionMessages, listSessions, listArchives, archiveSession } from '../../core/SessionStore.js'
+import { saveSessionMeta, loadSessionMeta, extractSessionTitle, generateSessionId, loadSessionMessages, listSessions, listArchives, archiveSession, isValidSessionId } from '../../core/SessionStore.js'
 import { getSessionWorkDirPath } from '../../core/ContextBuilder.js'
 import { setGlobalCwd, getGlobalCwd } from '../../core/cwd.js'
 import { CommandRegistry, createBuiltinCommands } from '../../core/CommandRegistry.js'
@@ -17,12 +17,14 @@ import { initCli, type BaseCliOpts } from './shared.js'
 export interface ServerCommandOpts extends BaseCliOpts {
   craft?: boolean
   plan?: boolean
+  autoApprove?: boolean
   profile?: string
 }
 
 export async function runServerCommand(opts: ServerCommandOpts): Promise<void> {
   const permMode = opts.plan ? 'plan' : opts.craft ? 'craft' : undefined
-  const ctx = await initCli({ ...opts, permMode, autoApprove: true })
+  // 非交互 server 默认遵循配置权限；仅显式 --auto-approve 时全自动批准
+  const ctx = await initCli({ ...opts, permMode, autoApprove: opts.autoApprove === true })
 
   await runServerMode(ctx.engine, ctx.provider, {
     sessionId: ctx.sessionId,
@@ -32,6 +34,8 @@ export async function runServerCommand(opts: ServerCommandOpts): Promise<void> {
     memoryCondense: ctx.config.agent?.memoryCondense ?? false,
     skillDistill: ctx.config.agent?.autoDistillSkill ?? false,
     buildPromptForMessage: ctx.buildPromptForMessage,
+    initSession: ctx.initSession,
+    auxiliaryProvider: ctx.auxiliaryProvider,
   })
 }
 
@@ -45,6 +49,9 @@ export interface ServerModeOpts {
   memoryCondense: boolean
   skillDistill: boolean
   buildPromptForMessage: (msg: string) => Promise<void>
+  /** 切换会话：同时切换存储、引擎 sessionId 与单写者租约 */
+  initSession: (sessionId: string) => void
+  auxiliaryProvider?: LLMProvider | null
 }
 
 export async function runServerMode(
@@ -54,8 +61,10 @@ export async function runServerMode(
 ): Promise<void> {
   process.env.AGENT_SERVER_MODE = '1'
 
-  const { sessionId } = opts
-  const { initialCwd, model, permMode, memoryCondense, skillDistill, buildPromptForMessage } = opts
+  let sessionId = opts.sessionId
+  let initialCwd = opts.initialCwd
+  const { model, permMode, memoryCondense, skillDistill, buildPromptForMessage, initSession, auxiliaryProvider } = opts
+  const auxProvider = auxiliaryProvider ?? provider
 
   // 注册压缩前归档回调
   engine.onBeforeCompact = async (summary: string) => {
@@ -128,15 +137,22 @@ export async function runServerMode(
           listArchives: () => listArchives(sessionId),
           newSession: () => {
             const newId = generateSessionId()
-            engine.clearHistory()
-            const newWorkDir = getSessionWorkDirPath(newId)
-            setGlobalCwd(newWorkDir)
+            // 切换到全新的会话存储；旧会话保留
+            initSession(newId)
+            sessionId = newId
+            initialCwd = getSessionWorkDirPath(newId)
+            setGlobalCwd(initialCwd)
             // 不调用 process.chdir，避免影响全局进程工作目录
           },
           switchSession: (id: string) => {
+            if (!isValidSessionId(id)) return false
             const messages = loadSessionMessages(id)
             if (!messages) return false
-            engine.store.replaceMessages(messages)
+            // 切换存储后加载目标会话；不能先 replaceMessages，否则会污染当前会话事实源
+            initSession(id)
+            sessionId = id
+            initialCwd = loadSessionMeta(id)?.workDir ?? getSessionWorkDirPath(id)
+            setGlobalCwd(initialCwd)
             return true
           },
           getAvailableModels: () => {
@@ -170,7 +186,15 @@ export async function runServerMode(
           },
         }
 
-        const result = await cmd.execute(parsed.args, serverCtx)
+        // 命令执行必须兜底：抛错会毒化 taskChain，后续消息将永不执行
+        let result: import('../../core/CommandRegistry.js').CommandResult
+        try {
+          result = await cmd.execute(parsed.args, serverCtx)
+        } catch (err) {
+          emit({ type: 'error', message: `命令执行失败: ${String(err)}` })
+          emit({ type: 'done' })
+          return
+        }
         if (result.type === 'exit') { process.exit(0) }
         if (result.type === 'message') {
           emit({ type: 'text_delta', delta: result.text })
@@ -186,8 +210,8 @@ export async function runServerMode(
             }
             const { title, lastUserMessage } = extractSessionTitle(engine.store.getMessages())
             saveSessionMeta(sessionId, { model, workDir: initialCwd, messageCount: engine.store.getMessageCount(), title, lastUserMessage })
-            void autoExtractMemories(engine, sessionId, provider, memoryCondense)
-            void autoDistillSkill(engine, provider, skillDistill)
+            void autoExtractMemories(engine, sessionId, auxProvider, memoryCondense)
+            void autoDistillSkill(engine, auxProvider, skillDistill)
           } catch (err) {
             emit({ type: 'error', message: `skill 执行失败: ${String(err)}` })
             emit({ type: 'done' })
@@ -204,8 +228,8 @@ export async function runServerMode(
           emit(ev)
         }
         saveSessionMeta(sessionId, { model, workDir: initialCwd, messageCount: engine.store.getMessageCount() })
-        void autoExtractMemories(engine, sessionId, provider, memoryCondense)
-        void autoDistillSkill(engine, provider, skillDistill)
+        void autoExtractMemories(engine, sessionId, auxProvider, memoryCondense)
+        void autoDistillSkill(engine, auxProvider, skillDistill)
       } catch (err) {
         process.stderr.write(`[server] 消息处理异常: ${String(err)}\n`)
         emit({ type: 'error', message: `消息处理失败: ${String(err)}` })
