@@ -80,6 +80,8 @@ agent:
   # 设为 0 可禁用自动压缩，手动用 /compact 命令触发
   autoCompactThreshold: 100000
   autoDistillSkill: false
+  # 辅助模型：压缩摘要、记忆提炼、技能沉淀等后台任务专用（留空沿用主模型）
+  # auxiliaryModel: qwen3.5-plus-2026-04-20
   autoPruneSessions: true
   pruneKeepCount: 50
   pruneMaxAgeDays: 90
@@ -113,9 +115,14 @@ gateway:
   host: 127.0.0.1
   token: ""
   # 用户列表（配置后前端显示用户名/密码登录界面）
+  # password 推荐使用 scrypt 哈希格式（scrypt:hex(salt):hex(hash)），生成命令：
+  #   node -e "const c=require('crypto');const s=c.randomBytes(16);console.log('scrypt:'+s.toString('hex')+':'+c.scryptSync('你的密码',s,64).toString('hex'))"
+  # 明文密码默认拒绝登录（安全默认）；如需临时使用明文，设 allowPlaintextPasswords: true，
+  # 登录验证成功后会自动将明文升级为哈希并写回本文件
   users:
     - username: admin
-      password: "<CHANGE_ME>"
+      password: "<scrypt:...>"
+  # allowPlaintextPasswords: false
 
 # 日志级别：debug | info | warn | error
 logging:
@@ -181,6 +188,7 @@ toolPermissions:
     - todo_update
     - todo_append
     - todo_reset
+  # 是否加载 mcp.json 中的 MCP 工具。默认 false（MCP 服务器可执行任意命令，需显式信任）
   allowMcpTools: false
 
 # Web 搜索配置

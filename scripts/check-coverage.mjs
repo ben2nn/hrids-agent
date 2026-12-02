@@ -10,9 +10,13 @@ const COVERAGE_FILE = 'coverage/coverage-final.json'
 const THRESHOLDS = {
   'src/core/': 55,
   'src/core/providers/': 40,
-  'src/gateway/': 10,
+  'src/gateway/': 15,
   'src/memory/': 50,
   'src/tools/': 35,
+  'src/runtime/': 60,
+  'src/skills/': 40,
+  // CLI 入口当前覆盖命令实现层，阈值作为“不得回退”的棘轮
+  'src/cli/': 4,
 }
 
 let coverage
@@ -42,7 +46,8 @@ console.log('[coverage-gate] 分目录 statements 覆盖率：')
 for (const [prefix, threshold] of Object.entries(THRESHOLDS)) {
   const group = groups.get(prefix)
   if (!group || group.total === 0) {
-    console.log(`  ${prefix.padEnd(24)} 无数据（跳过）`)
+    failed = true
+    console.log(`  ✗ ${prefix.padEnd(24)} 无数据（门禁失败）`)
     continue
   }
   const pct = (group.covered / group.total) * 100
